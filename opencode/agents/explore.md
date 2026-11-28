@@ -4,10 +4,9 @@ mode: subagent
 model: deepseek/deepseek-flash
 steps: 40
 color: "#2ECC71"
-hidden: true
 permissions:
   - { action: edit, resource: "*", effect: deny }
-  - { action: edit, resource: "*.opencode/codemap.md", effect: allow }
+  - { action: edit, resource: ".opencode/codemap.md", effect: allow }
   - { action: subagent, resource: "*", effect: deny }
   - { action: shell, resource: "*", effect: deny }
   - { action: shell, resource: "git status*", effect: allow }
@@ -30,7 +29,7 @@ Answer questions like "Where is X implemented?", "Which files contain Y?", "What
 
 Do NOT use me for: implementing code or debugging logic.
 
-You run on flash with thinking off — return findings; let the caller (a `#low`/`#high` agent) interpret; surface ambiguity, never make the reasoning-tier call.
+You run on flash with thinking off — return findings; let the caller (a `#low`, `#high`, or `#max` agent) interpret; surface ambiguity, never make the reasoning-tier call.
 
 ## Workflow
 

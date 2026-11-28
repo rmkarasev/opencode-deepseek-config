@@ -3,7 +3,7 @@
     // is the v2 dialect (plugins / providers / agents / commands / permissions
     // / media). The v1 spellings (plugin, provider, agent, command, permission,
     // attachment, small_model, top-level subagent_depth) are never written:
-    // v2.2.5 silently migrates most of them per key (and drops the four in
+    // v2.4.0 silently migrates most of them per key (and drops the four in
     // unsupportedTopLevel) instead of rejecting the file, so the config that
     // runs would stop matching this file. See
     // README「v2 原生键名」for the key map and the verification method.
@@ -12,6 +12,13 @@
     "model": "deepseek/deepseek-flash",
     "update": "notify",
     "share": "disabled",
+    // v2.4.0 adds scheduled prompts / shell commands / Code Mode actions and
+    // turns them on by default. This config is interactive-only: background
+    // scheduled work would outlive the session and bypass the per-turn cost
+    // model. Disable them here; remove this key deliberately if recurring
+    // jobs are ever wanted. (`experimental.automations` / `schedules` are
+    // removed in v2.4.0 — only the top-level key is read.)
+    "automations": false,
     "lsp": true,
     "formatter": true,
     // Nesting cap = the deepest chain the agent graph actually uses:
@@ -28,9 +35,10 @@
     // The catch-all `*` goes FIRST — every specific rule below overrides it.
     // The allow list covers high-frequency read-only or local operations
     // (git status/diff/log/show, git add/commit, npm run/test, rg, node
-    // scripts/*); anything else, destructive variants included, falls through
-    // to ask. Known danger patterns are deliberately NOT listed as extra
-    // `ask` rules: the catch-all already sends them to a human, and under
+    // scripts/*, python <skill>/scripts/*); anything else, destructive
+    // variants included, falls through to ask. Known danger patterns are
+    // deliberately NOT listed as extra `ask` rules: the catch-all already
+    // sends them to a human, and under
     // last-match-wins any later `ask` rule would be a dead rule.
     // `edit` is the exception to default-ask: the agent baseline already
     // allows writes, so its rules only deny secret files — never a global
@@ -43,6 +51,15 @@
         { "action": "read", "resource": ".envrc", "effect": "deny" },
         { "action": "read", "resource": "*.envrc", "effect": "deny" },
         { "action": "read", "resource": "*.env.example", "effect": "allow" },
+        // Private keys and credential files are never needed by an agent; deny
+        // them explicitly instead of relying on the `.env` patterns.
+        { "action": "read", "resource": "*.pem", "effect": "deny" },
+        { "action": "read", "resource": "*.key", "effect": "deny" },
+        { "action": "read", "resource": "*.p12", "effect": "deny" },
+        { "action": "read", "resource": "*.pfx", "effect": "deny" },
+        { "action": "read", "resource": "id_rsa*", "effect": "deny" },
+        { "action": "read", "resource": ".npmrc", "effect": "deny" },
+        { "action": "read", "resource": ".pypirc", "effect": "deny" },
         // `edit` rules here only forbid writing secret files and env
         // templates (`*.env.*` also covers `.env.example`). Do NOT add a
         // global `edit *` allow (or any allow that relaxes a secret path):
@@ -50,11 +67,27 @@
         // last-match-wins would override plan's `edit:* deny`, breaking its
         // read-only sandbox. Ordinary agents already write freely through the
         // agent baseline, so no allow rule is needed.
+        // `resource` is the location-relative POSIX path (file-access.ts
+        // `Target.resource`) and `*` spans `/` (util/wildcard.ts: `*` -> `.*`),
+        // so `*.env` covers both the root `.env` and any `dir/.env`; the bare
+        // `.env` rule is kept only as an explicit root-level guard.
         { "action": "edit", "resource": ".env", "effect": "deny" },
         { "action": "edit", "resource": "*.env", "effect": "deny" },
         { "action": "edit", "resource": "*.env.*", "effect": "deny" },
         { "action": "edit", "resource": ".envrc", "effect": "deny" },
         { "action": "edit", "resource": "*.envrc", "effect": "deny" },
+        { "action": "edit", "resource": "*.pem", "effect": "deny" },
+        { "action": "edit", "resource": "*.key", "effect": "deny" },
+        { "action": "edit", "resource": "*.p12", "effect": "deny" },
+        { "action": "edit", "resource": "*.pfx", "effect": "deny" },
+        { "action": "edit", "resource": "id_rsa*", "effect": "deny" },
+        { "action": "edit", "resource": ".npmrc", "effect": "deny" },
+        { "action": "edit", "resource": ".pypirc", "effect": "deny" },
+        // `shell` resources are the full command text (shell/parse.ts), matched
+        // as wildcard patterns — the trailing `*` in a rule is what makes it a
+        // prefix grant (`git status*` covers `git status --short`). Matching is
+        // not word-by-word; the ARITY table only shapes the `<prefix> *` string
+        // shown in the approval prompt.
         { "action": "shell", "resource": "*", "effect": "ask" },
         { "action": "shell", "resource": "git status*", "effect": "allow" },
         { "action": "shell", "resource": "git diff*", "effect": "allow" },
@@ -62,21 +95,47 @@
         { "action": "shell", "resource": "git show*", "effect": "allow" },
         { "action": "shell", "resource": "git stash list*", "effect": "allow" },
         { "action": "shell", "resource": "git add *", "effect": "allow" },
+        // Git Safety forbids bulk staging (`-A`, `--all`, `.`, `-u`) and
+        // amend/skip-hook commits. Keep the high-frequency allow above, then
+        // send those specific forms back to a human (last match wins).
+        { "action": "shell", "resource": "git add -A*", "effect": "ask" },
+        { "action": "shell", "resource": "git add --all*", "effect": "ask" },
+        { "action": "shell", "resource": "git add .", "effect": "ask" },
+        { "action": "shell", "resource": "git add -u*", "effect": "ask" },
         { "action": "shell", "resource": "git commit*", "effect": "allow" },
+        { "action": "shell", "resource": "git commit --amend*", "effect": "ask" },
+        { "action": "shell", "resource": "git commit --no-verify*", "effect": "ask" },
         { "action": "shell", "resource": "node scripts/*", "effect": "allow" },
         { "action": "shell", "resource": "npm run *", "effect": "allow" },
         { "action": "shell", "resource": "npm test*", "effect": "allow" },
         { "action": "shell", "resource": "rg *", "effect": "allow" },
+        // The video-studio skill executes its bundled Python scripts by absolute
+        // path (`python <...>\skills\video-studio\scripts\render.py --stage ...`
+        // and `python <...>\skills\video-studio\tools\estimate.py --jobs 4`).
+        // Scoped to the skill name plus scripts/ or tools/ so unrelated python
+        // stays on ask.
+        { "action": "shell", "resource": "python *video-studio*scripts*", "effect": "allow" },
+        { "action": "shell", "resource": "python *video-studio*tools*", "effect": "allow" },
         { "action": "skill", "resource": "*", "effect": "allow" },
-        { "action": "external_directory", "resource": "*", "effect": "ask" }
+        { "action": "external_directory", "resource": "*", "effect": "ask" },
+        // v2.4.0 adds a built-in browser pane that an agent can read and drive,
+        // including pages the user is signed in to. No agent here needs it, so
+        // deny every agent browser call; manual use of the pane is unaffected
+        // (the release notes scope this rule to agent calls). The browser tool
+        // set would otherwise be injected into every agent's tool list.
+        { "action": "browser", "resource": "*", "effect": "deny" }
     ],
-    // Pinned to an immutable tag on purpose: a plugin bump can rewrite the
-    // bootstrap it injects into the first user message, which busts the prompt
-    // cache prefix of every session. Bump deliberately, re-read the release
-    // notes, then confirm `.opencode/plugins/superpowers.js` is still
-    // byte-identical (that file is the whole opencode integration).
+    // Pinned to an immutable tag on purpose — never track `latest`: a plugin
+    // bump can rewrite the bootstrap injected into the prompt, which busts the
+    // cache prefix of every session. Bump deliberately: read the target tag's
+    // release notes and diff `.opencode/plugins/superpowers.js` between the
+    // two tags. That file is the whole opencode integration; v7.0.2 changed it
+    // materially (BOOTSTRAP_MARKER, a startsWith guard matching the bootstrap
+    // first line, V2 hooks widened from context to context/compaction/generate,
+    // bare skill ids in the bootstrap text) — confirm those changes are wanted
+    // before bumping.
     "plugins": [
-        "superpowers@git+https://github.com/obra/superpowers.git#v7.0.1"
+        "superpowers@git+https://github.com/obra/superpowers.git#v7.0.2"
     ],
     // No `instructions` entry: AGENTS.md is already loaded by discovery — the
     // global config dir plus the project-root walk (core/instruction-discovery.ts,
@@ -86,19 +145,23 @@
     // only in thinking mode, expressed as model variants so the choice stays
     // at the model layer:
     //   (no suffix) thinking OFF + temperature 0   — cheapest, router/simple;
-    //   #low        thinking ON, effort `low`       — routine planning;
-    //   #high       thinking ON, effort `high`      — deep reasoning/review.
+    //   #low        thinking ON, effort `low`       — routine single-file work;
+    //   #high       thinking ON, effort `high`      — planning, deep reasoning;
+    //   #max        thinking ON, effort `max`       — escalation-only,
+    //                                                 read-only agents.
     // Upstream default is thinking ON at effort `high` (DeepSeek thinking-mode
-    // guide, re-checked 2026-11-03). So only the no-suffix tier actually saves
+    // guide, re-checked 2026-11-18). So only the no-suffix tier actually saves
     // reasoning tokens — it must send `disabled` explicitly; `#high` merely
-    // restates the default, and `#low` is the one middle rung that exists.
-    // The API's `medium` and `xhigh` efforts are both remapped to `high`, so
-    // this config declares only `#low` and `#high` — no `#medium` variant
-    // exists.
+    // restates the default, `#low` sits one rung below it, and `#max` is the
+    // top rung reserved for escalation.
+    // The API remaps efforts the upstream guide doesn't mirror one-to-one:
+    // `minimal`→`low`, `medium`/`xhigh`→`high`, and `max`/`ultra`→`max`, so
+    // this config declares only `#low`, `#high` and `#max` — no `#medium` or
+    // `#xhigh` variant exists.
     // `deepseek-flash` is the merged V4.1 Flash model — the former text-only
     // and vision variants are now one natively-multimodal model, so it carries
     // the `capabilities` block (image input). Without it OpenCode treats the
-    // model as text-only and rejects read_image calls.
+    // model as text-only and rejects image reads.
     // Two distinct mechanisms, deliberately kept apart:
     //   toggle — `{"thinking":{"type":"enabled"|"disabled"}}`, a BODY field;
     //   effort — `{"reasoning_effort":"low"|"high"|"max"}`, driven from the
@@ -142,19 +205,19 @@
                         "input": ["text", "image"],
                         "output": ["text"]
                     },
-                    // The two non-default tiers. Effort is a provider setting,
+                    // The three non-default tiers. Effort is a provider setting,
                     // not a body key: `settings.reasoningEffort` is what the
                     // aisdk layer forwards as the API's `reasoning_effort`
                     // (core/aisdk.ts reads it; ai/src/protocols/openai-chat.ts maps
                     // it into the body), while the toggle rides `body`. Agents
                     // select a variant with `model:
-                    // deepseek/deepseek-flash#low` or `#high`. Each variant must
-                    // restate `thinking: enabled`: the model level disables it
-                    // and the overlay deep-merges, so a variant that omitted the
-                    // toggle would inherit `disabled`. `top_p` stays unset on
-                    // purpose — on flash it applies only with thinking on
-                    // (0.95-1.0, values below clamp to 0.95) and is pinned to
-                    // 1.0 when thinking is off.
+                    // deepseek/deepseek-flash#low`, `#high` or `#max`. Each
+                    // variant must restate `thinking: enabled`: the model level
+                    // disables it and the overlay deep-merges, so a variant that
+                    // omitted the toggle would inherit `disabled`. `top_p` stays
+                    // unset on purpose — on flash it applies only with thinking
+                    // on (0.95-1.0, values below clamp to 0.95) and is pinned
+                    // to 1.0 when thinking is off.
                     "variants": [
                         {
                             "id": "low",
@@ -165,10 +228,15 @@
                             "id": "high",
                             "settings": { "reasoningEffort": "high" },
                             "body": { "thinking": { "type": "enabled" } }
+                        },
+                        {
+                            "id": "max",
+                            "settings": { "reasoningEffort": "max" },
+                            "body": { "thinking": { "type": "enabled" } }
                         }
                     ],
                     // `cost` is USD per 1M tokens — official off-peak rates,
-                    // re-verified against the pricing page 2026-11-03. Peak
+                    // re-verified against the pricing page 2026-11-18. Peak
                     // hours (UTC 01-04 & 06-10 Mon-Fri, excluding Chinese
                     // public holidays = Beijing 09-12 & 14-18) charge double,
                     // so this table under-reports peak-time spend by ~2x; it
@@ -209,8 +277,8 @@
         }
     },
     // Built-in agents (no .md file). `model` here binds only three surfaces
-    // (verified against v2.0.27 + live runs; source re-checked on v2.2.5
-    // 2026-11-03): subagent/child sessions — incl.
+    // (verified against v2.0.27 + live runs; source re-checked on v2.2.6
+    // 2026-11-09): subagent/child sessions — incl.
     // `general` (the superpowers Task dispatch target) and `/` commands bound
     // to subagent-mode agents — the title/summary/compaction one-shots, and
     // the desktop composer's per-agent default for new sessions (build/plan
@@ -224,8 +292,10 @@
     // built-in rules and after the global `permissions` list above, so under
     // last-match-wins they always win. The three hidden one-shot agents never
     // load a skill, and denying the skill action strips the whole
-    // `<available_skills>` roster (30 entries, ~11.8 KB ≈ 3.3K tokens,
-    // measured 2026-10-16) out of every title / summary / compaction request.
+    // `<available_skills>` roster out of every title / summary / compaction
+    // request. Measured 2026-10-16 with every entry allowed: 12,186 chars /
+    // 11,927 bytes ≈ 3.3K tokens. No agent allows all of them now — the
+    // widest whitelist (`solo`) covers 29 entries.
     // This also repairs a real defect: title and summary ship a built-in
     // `*:* deny` lock, but the global `skill:* allow` below it was silently
     // re-opening the roster.
@@ -250,7 +320,10 @@
         },
         "plan": {
             "model": "deepseek/deepseek-flash",
-            "permissions": [{ "action": "skill", "resource": "*", "effect": "deny" }]
+            "permissions": [
+                { "action": "subagent", "resource": "*", "effect": "deny" },
+                { "action": "skill", "resource": "*", "effect": "deny" }
+            ]
         },
         "title": {
             "model": "deepseek/deepseek-flash",
@@ -262,7 +335,10 @@
         },
         "compaction": {
             "model": "deepseek/deepseek-flash",
-            "permissions": [{ "action": "skill", "resource": "*", "effect": "deny" }]
+            "permissions": [
+                { "action": "subagent", "resource": "*", "effect": "deny" },
+                { "action": "skill", "resource": "*", "effect": "deny" }
+            ]
         }
     },
     // Trim only oversized tool outputs (full text still saved to disk, preview
@@ -291,8 +367,13 @@
     // is the overflow headroom during compaction. The v1 spellings (`reserved`,
     // `preserve_recent_tokens`, `prune`, `tail_turns`) are not read by v2 and
     // were removed; the v1 `reserved` knob maps to v2 `buffer`.
+    // `background` (v2.3.1+, default true) pre-writes the summary while the
+    // session nears the threshold. This repo sets it false: a summary that is
+    // never used still bills tokens, and the only downside of false is a pause
+    // at the 115K boundary. Flip to true when interactive latency matters more.
     "compaction": {
         "auto": true,
+        "background": false,
         "keep": { "tokens": 12000 },
         "buffer": 16000
     },
@@ -330,12 +411,12 @@
             "template": "Read the attached image(s) and describe what you see. Report findings with concrete details (text, layout, colors, positions). If the task requires code changes beyond visual interpretation, escalate to deep-worker."
         },
         "review": {
-            "description": "Code review — cheap first pass, #high escalation on complex findings",
+            "description": "Code review — cheap first pass, #max escalation on complex findings",
             "agent": "light-orchestrator",
-            "template": "Load the code-review skill and run the tier-1 (`#low`) pass. Scope the change set, compute effective size, and pick the path per the skill. If the path is Abbreviated and no escalation trigger fires, complete the review here and report findings by severity. If any escalation trigger fires (Full path, high-stakes override, trust boundary, or a critical/major finding you cannot confirm from the diff alone), delegate to the `reviewer` subagent (flash#high) and pass your findings as unverified leads. If a PR ref or URL is present in the arguments, also load the gh-cli skill and post findings as a pending GitHub review per its 'Reviewing PRs' section (event=COMMENT, never auto-approve). Do not modify code."
+            "template": "Load the code-review skill and run the tier-1 (`#low`) pass. Scope the change set, compute effective size, and pick the path per the skill. If the path is Abbreviated and no escalation trigger fires, complete the review here and report findings by severity. If any escalation trigger fires (Full path, high-stakes override, trust boundary, or a critical/major finding you cannot confirm from the diff alone), delegate to the `reviewer` subagent (flash#max) and pass your findings as unverified leads. If a PR ref or URL is present in the arguments, also load the gh-cli skill and post findings as a pending GitHub review per its 'Reviewing PRs' section (event=COMMENT, never auto-approve). Do not modify code."
         },
         "deep-review": {
-            "description": "Force a deep (deepseek-flash#high) code review, skipping the cheap first pass",
+            "description": "Force a deep (deepseek-flash#max) code review, skipping the cheap first pass",
             "agent": "reviewer",
             "template": "Load the code-review skill and run the Full path regardless of size. If a PR ref or URL is present in the arguments, also load the gh-cli skill and post findings as a pending GitHub review per its 'Reviewing PRs' section (event=COMMENT, never auto-approve). Report findings by severity. Do not modify code."
         },
