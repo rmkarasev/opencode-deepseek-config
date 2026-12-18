@@ -15,10 +15,21 @@ PIL 路线的十种构图各自摆绝对坐标（kicker/title/sub/panel），一
 每画一行就记一条最终落笔矩形（align/tracking/视差/入场偏移都已算进去）。
 
 判定（按场景，取段内若干关键帧）：
+  * 采样点必须覆盖**逐字显现期**：语句/引文在 min(1.6, dur*0.45) 秒内逐字显现，
+    旧版只取 0.35/0.55/0.8，对 5.5 s 的段而言 0.35 已经落在显现结束之后——
+    实测一个 56 px 的字形重叠连续躲过三轮全量 QA。现在前置 0.05/0.10/0.18。
   * 两个不同文本的框**相交面积** >= 较小框面积的 18% -> error；
+  * 同一帧里两处画了**归一化后相同**的文字（去标点/空白）-> warning：
+    典型成因是中部标签缺省回退 sub，同一句在中部与底部各画一遍（"信息说两遍"，
+    不是几何压盖，旧判据一条都不报）。不升级为 error：老剧本没有 midcap 时
+    这是既有行为，按"只加不改"的兼容口径先告警。
   * 框越出 SAFE 安全区（上下左右各 2px 容差）-> error；
   * 框落进字幕带 SUB_BAND -> warning（字幕带由 frame 层叠在画面上，正文不该压进去）；
-  * 角色为 hud / number / decor 的框不参与两两相交判定（设计允许它们与正文重叠）。
+  * 角色为 hud / number / decor 的框不参与两两相交判定（设计允许它们与正文重叠）；
+  * 框内文字被渲染器硬截断（剧本字数 > 该构图的显示上限）-> error。
+    这是**静态**判定：scenes.py 的画面上限由它自己的 display_cap(scene) 声明
+    （statement 是 24 字），这里只负责拿剧本去比——门禁不抄第二个上限数字。
+    旧版 scenes.py 没有 display_cap 时只记一行 skipped 说明，不冒充查过。
 
 三档语义（与其它门禁一致）：
   * pass：真的查了，且 0 error；
@@ -50,9 +61,11 @@ def find_conflicts(boxes, safe=None, sub_band=None):
     """纯函数：给一组 (text,x0,y0,x1,y1,size,role)，返回 (errors, warnings)。"""
     errs, warns = [], []
     rows = [b for b in boxes if _area(b) > 0]
+    # 角色豁免**只**作用于下面的两两相交循环：hud/number/decor 按设计允许与正文重叠
+    # （品牌名压正文是常见的），但"越出安全区 / 压进字幕带"是对画面本身的约束，与角色
+    # 无关。旧实现把 continue 写在这里，这三类框连越界都不查——而 frame-qa.md 写的是
+    # "不参与两两相交"，代码却顺手把 SAFE / 字幕带一起放过了。
     for b in rows:
-        if b[6] in ROLE_EXEMPT:
-            continue
         x0, y0, x1, y1 = b[1], b[2], b[3], b[4]  # noqa: E501 (box: text,x0,y0,x1,y1,size,role)
         if safe:
             if (x0 < safe[0] - SAFE_TOL or x1 > safe[2] + SAFE_TOL
@@ -80,10 +93,44 @@ def find_conflicts(boxes, safe=None, sub_band=None):
                 errs.append("文字压盖 %.0f%%：%r 与 %r（框 %s / %s）"
                             % (frac * 100, str(a[0])[:16], str(b[0])[:16],
                                [int(x) for x in a[1:5]], [int(x) for x in b[1:5]]))
+    # 同帧重复文字（归一化后相同）：不是压盖，是"同一句话在屏幕上出现两遍"。
+    # 旧判据只算几何相交，于是"中部标签回退 sub"这种重复一条都不报——
+    # 实测独立评审为此连开 7 轮。这里只记 warning：老剧本没有 midcap 是既有行为。
+    seen = {}
+    for b in body:
+        key = _norm_text(b[0])
+        if len(key) < 2:
+            continue
+        first = seen.get(key)
+        if first is None:
+            seen[key] = b
+            continue
+        warns.append("同帧重复文字 %r：两处都画了同一句（y=%.0f 与 y=%.0f）"
+                     % (str(b[0])[:18], first[2], b[2]))
     return errs, warns
 
 
-def _scene_frames(scene, fracs=(0.35, 0.55, 0.8)):
+def _norm_text(text):
+    """归一化：去掉空白与标点，只留可判"是不是同一句话"的字符。"""
+    out = []
+    for ch in str(text or ""):
+        if ch.isspace():
+            continue
+        if ch.isalnum() or "\u4e00" <= ch <= "\u9fff":
+            out.append(ch)
+    return "".join(out)
+
+
+# 采样点：前三帧专门覆盖逐字显现期（语句/引文在 min(1.6, dur*0.45) 秒内显完），
+# 后三帧看落定后的版式。只取后三帧会让"显现期字形重叠"结构性逃检——实测连续三轮
+# 全量 QA 都没看见 56 px 的重叠，根因就在这里。
+REVEAL_FRACS = (0.05, 0.10, 0.18)
+_SETTLED_FRACS = (0.35, 0.55, 0.8)
+
+
+def _scene_frames(scene, fracs=None):
+    if fracs is None:
+        fracs = REVEAL_FRACS + _SETTLED_FRACS
     dur = float(scene.get("dur") or 0.0)
     return [max(0.0, min(dur - 1e-3, dur * float(f))) for f in fracs]
 
@@ -94,10 +141,20 @@ def scan(tl, scenes_mod, script, safe=None, sub_band=None, max_scenes=None):
     约束：必须**进程内**调用 scenes_mod（采集器是模块级全局），不能起子进程。
     """
     rep = {"errors": [], "warnings": [], "checked": 0, "skipped": [],
-           "boxes": 0}
+           "failed": [], "boxes": 0}
     if scenes_mod is None or not hasattr(scenes_mod, "text_qa_start"):
         rep["skipped"].append("scenes.py 不支持文字框采集（旧版/自写渲染器）：本片没查")
         return rep
+    # 显示上限由渲染器声明（scenes.display_cap），门禁端不复制这个数字：
+    # 两边各写一份 24 会悄悄漂移——这正是本次「画面少了一半字、G13 全绿」的成因。
+    cap_fn = getattr(scenes_mod, "display_cap", None)
+    if not callable(cap_fn):
+        # 旧版 scenes.py 没有声明上限：这一类错误**没查**，必须写进 skipped，
+        # 否则报告里和「查了 0 处」长得一样。
+        rep["skipped"].append(
+            "scenes.py 没有 display_cap()（旧版/自写渲染器）：本片没查「框内文字被裁」"
+            "（框相交/越界照查）")
+        cap_fn = None
     scenes = list((tl or {}).get("scenes") or [])
     if max_scenes:
         scenes = scenes[:int(max_scenes)]
@@ -109,6 +166,24 @@ def scan(tl, scenes_mod, script, safe=None, sub_band=None, max_scenes=None):
         if not any_txt:
             rep["skipped"].append("%s: 本段无文字" % s.get("id"))
             continue
+        # 「框内文字被裁」：渲染器把超长大字硬截断（statement 只画前 24 字），
+        # 框本身再合规也救不回来——观众看到的是断句。这条静态查，不依赖关键帧。
+        if cap_fn is not None:
+            try:
+                cap = cap_fn(s)
+            except Exception as e:                          # noqa: BLE001
+                rep["failed"].append("%s: display_cap() 调用失败 %s" % (s.get("id"), e))
+                cap = None
+            if cap is not None:
+                want = str(s.get("big") or s.get("text") or "")
+                try:
+                    cap = int(cap)
+                except (TypeError, ValueError):
+                    cap = None
+                if cap is not None and len(want) > cap:
+                    rep["errors"].append(
+                        "%s: 文字被渲染器截断（%d 字 > 上限 %d，只画前 %d 字，开头 %r）"
+                        % (s.get("id"), len(want), cap, cap, want[:20]))
         got = 0
         failed = False
         for lt in _scene_frames(s):
@@ -119,7 +194,10 @@ def scan(tl, scenes_mod, script, safe=None, sub_band=None, max_scenes=None):
                                       int(round((float(s.get("start") or 0.0) + lt)
                                                 * float(tl.get("fps") or 30))))
             except Exception as e:                              # noqa: BLE001
-                rep["skipped"].append("%s: 采集帧渲染失败 %s" % (s.get("id"), e))
+                # 渲染失败**不是**"本段没文字"：它意味着这一段的压盖查不到。
+                # 单独记进 failed，由 gate_result 降级为 skipped——以前混进 skipped，
+                # 其他段查到 0 错就整条记 pass，"有段没查成"被当成"全片无压盖"。
+                rep["failed"].append("%s: 采集帧渲染失败 %s" % (s.get("id"), e))
                 scenes_mod.text_qa_take()
                 failed = True
                 break
@@ -163,6 +241,12 @@ def gate_result(rep, name="G13"):
         return dict(gate=name, status="skipped",
                     detail="没有可检查的场景（%s）"
                            % ("；".join(why[:2]) or "时间轴里没有段"))
+    if rep.get("failed"):
+        return dict(gate=name, status="skipped",
+                    detail="%d 段采集帧渲染失败，这些段的压盖无法证明（不能当 0 处压盖）：%s"
+                           % (len(rep["failed"]), "；".join(str(x) for x in rep["failed"][:2])),
+                    values={"scenes": checked, "boxes": boxes,
+                            "failed": [str(x) for x in rep["failed"][:10]]})
     if boxes == 0:
         return dict(gate=name, status="skipped",
                     detail="%d 段有文字但一个文字框都没采到（采集钩子失效或框全被裁掉，"

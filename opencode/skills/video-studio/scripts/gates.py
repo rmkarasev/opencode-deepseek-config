@@ -20,6 +20,7 @@
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 import json
 import os
 import time
@@ -32,10 +33,20 @@ GATES = {
     "stills": "母版静帧已亲眼看过（work/qa/sheet.png）",
     "facts": "上屏数字已核对出处（FACTS.md）",
     "release": "成片已验收（音画 / 字幕 / 响度）",
+    # 独立终检的**结论**必须落成一个可签核的记录：--stage review 只证明「评审包生成了」，
+    # 不证明有人看过。R1 的 detail 自己写着「要人/评审 agent 看过才算过」，但系统里过去
+    # 没有任何地方记「谁看过、结论是什么」——那 R1 就只是一句口号（v3.1.0 补上这道闸）。
+    "review": "独立终检结论已回收（评审包已生成，且评审者给出过结论）",
 }
-GATE_ORDER = ("style", "stills", "facts", "release")
+GATE_ORDER = ("style", "stills", "facts", "review", "release")
 
 OK, FAIL, SKIP = "pass", "fail", "skipped"
+
+# advisory 门禁：fail 只进报告与修复建议，**不阻断成片输出**（也不因 --strict-gates 升级）。
+# 目前只有 G16（LLM 成本）是 advisory：成本超支值得报警并给修法，但"片子本身没问题"
+# 不该因为 agent 多花了几千 token 就交不出去。把它做成 pass/fail/skipped 三档而不是
+# 单独的 warning 字段，是为了让"这次真的没查"（skipped）与"查了但超支"（fail）分得开。
+ADVISORY_GATES = ("G16",)
 
 
 def _sha1_text(s):
@@ -80,6 +91,29 @@ def web_asset_fingerprint(entry):
     return _sha1_text("\n".join(rows)), names
 
 
+def _layout_token():
+    """当前生效画幅档的指纹（layoutkit profile 的几何 + 字号档）。
+
+    为什么在这里惰性导入：gates.py 的约束是"纯标准库"，模块级 import layoutkit 会把
+    这个文件绑到渲染栈上（selfcheck 的纯函数用例不需要那一整套）。
+
+    只有**确实没有画幅概念**（layoutkit 根本不在这台机器上：裸机器 / 只拷了 gates.py）
+    才返回空串。layoutkit 在、但导入或读属性失败，说明渲染栈坏了——这时返回空串会让
+    contentHash 不含画幅，横屏签过 release 的片改 --layout portrait 重出后旧签核仍显示
+    "已签"，与 content_hash 注释里"画幅必须进指纹"的承诺正好相反。所以这种失败必须
+    抛出去让调用方看见（签核失效/显式报错），绝不静默把画幅从指纹里删掉。
+    """
+    try:
+        import layoutkit as _LK
+    except ImportError:
+        if importlib.util.find_spec("layoutkit") is None:
+            return ""       # 模块根本不存在：调用方也没有画幅概念，空串不影响结论
+        # 模块在、导入失败：依赖缺失或模块自身出错，属于渲染栈故障，不许降级成"无画幅"。
+        raise
+    return "".join(str(x) for x in (_LK.PROFILE.get("key"), _LK.W, _LK.H,
+                                    _LK.SAFE, _LK.SUB_BAND, _LK.TYPE_SCALE))
+
+
 def content_hash(script=None, scenes_path="", script_path="", engine="pil", web_entry="",
                  work=""):
     """本次渲染的"内容身份"：剧本 + 场景代码 + 冻结设计 + 生成设计的引擎 + 引擎（web 时再加页面脚本）。
@@ -114,6 +148,11 @@ def content_hash(script=None, scenes_path="", script_path="", engine="pil", web_
         "script_file": _sha1_file(script_path) if script_path else "",
         "scenes": _sha1_file(scenes_path) if scenes_path else "",
         "engine": eng,
+        # 画幅档（横屏 16:9 / 竖屏 9:16）必须进指纹：画布尺寸、安全区、字幕带、字号档
+        # 全由 layoutkit profile 在导入期定死，同一份剧本在两种画幅下每一像素都不同。
+        # 不纳入的话：横屏签过 release 的片，改 --layout portrait 重出后旧签核仍显示"已签"，
+        # 等于人工验收被静默沿用到另一次交付上——正是"内容变了旧签核自动失效"的反例。
+        "layout": _layout_token(),
     }
     design_path = os.path.join(str(work), "design.json") if work else ""
     if design_path and os.path.exists(design_path):
@@ -127,6 +166,22 @@ def content_hash(script=None, scenes_path="", script_path="", engine="pil", web_
     return _sha1_text(json.dumps(payload, sort_keys=True))
 
 
+def _new_run_id(work):
+    """生成这次运行的 runId：秒 + 毫秒，再用 work/runs/<id> 是否存在兜底加序号。
+
+    为什么不能只用秒：同一秒内连跑两次（自检循环、CI、脚本重试）会算出同一个 runId，
+    work/runs/<runId>/ 下的 run.json / gates.json / QC-REPORT.md 互相覆盖，事后查
+    "上一版结论"看到的是这一版——归档的意义正好丢了。毫秒把同秒碰撞压到极低，
+    目录存在性检查再兜一层，保证同一个 work 里不会出现两个相同的 runId。
+    """
+    base = time.strftime("r%Y%m%d-%H%M%S") + "-%03d" % int(time.time() * 1000 % 1000)
+    rid, n = base, 1
+    while os.path.isdir(os.path.join(str(work), "runs", rid)):
+        n += 1
+        rid = "%s-%d" % (base, n)
+    return rid
+
+
 class GateLedger:
     """一次运行内的门禁账本（多 stage 共用；--stage all 时是同一个对象）。"""
 
@@ -135,9 +190,9 @@ class GateLedger:
         self.work = str(work or "work")
         self.items = []
         self.t0 = time.time()
-        # run_id 是"这一版"的标签（--run-id）。没给就按时间戳生成，
+        # run_id 是"这一版"的标签（--run-id）。没给就按"秒+毫秒+目录去重"生成，
         # 保证每次运行在 work/runs/<runId>/ 下都有独立记录，而不是互相覆盖。
-        self.run_id = str(run_id or "").strip() or time.strftime("r%Y%m%d-%H%M%S")
+        self.run_id = str(run_id or "").strip() or _new_run_id(self.work)
         self.script = script or {}
         self.scenes_path = str(scenes_path or "")
         self.script_path = str(script_path or "")
@@ -151,6 +206,10 @@ class GateLedger:
         if self.engine == "web":
             _fp, self.web_assets = web_asset_fingerprint(self.web_entry)
         self.bypassed = []          # --no-gate 绕过的记录（必须留痕）
+        # G16 LLM 成本摘要（render.py 的 _qa_llm_cost_gate 写入）：metrics / fixes / thresholds。
+        # 单独存一份而不是只塞进 detail：QC 报告要拿它渲染"成本修复建议"小节，
+        # 而 detail 是一行给人看的字符串，装不下可执行的多条修法。
+        self.llm_cost = None
 
     # ---- 记账 ----
     def add(self, gid, title, status, detail="", at=None):
@@ -192,13 +251,20 @@ class GateLedger:
         return c
 
     def exit_errors(self, strict=False):
-        """该让命令失败吗：任何 fail 都失败；--strict-gates 下 skipped 也算失败。"""
+        """该让命令失败吗：任何 fail 都失败；--strict-gates 下 skipped 也算失败。
+
+        advisory 门禁（ADVISORY_GATES，目前是 G16）例外：它 fail 只进报告，
+        不改变退出码；--strict-gates 也不升级——"成本超支"不该让成片交不出去。
+        报告里的结论分支会单独写"有条件通过：advisory fail N 项"，不会假装全绿。
+        """
         errs = ["[%s] %s %s" % (x["id"], x["title"],
                                 ("— " + x["detail"]) if x["detail"] else "")
-                for x in self.items if x["status"] == FAIL]
+                for x in self.items
+                if x["status"] == FAIL and x["id"] not in ADVISORY_GATES]
         if strict:
             errs += ["[%s] %s：本次**没有执行**（--strict-gates 下算失败）"
-                     % (x["id"], x["title"]) for x in self.items if x["status"] == SKIP]
+                     % (x["id"], x["title"]) for x in self.items
+                     if x["status"] == SKIP and x["id"] not in ADVISORY_GATES]
         return errs
 
     # ---- 落盘 ----
@@ -211,6 +277,9 @@ class GateLedger:
         if self.engine == "web":
             # 审计用：让用户/CI 能看出这个指纹到底盖了哪些页面脚本（不进 hash，绝对路径不外泄）
             d["webAssets"] = list(self.web_assets)
+        if self.llm_cost:
+            # 只放摘要，不放账本原文（work/llm-cost.jsonl 才是原文；这里给报告用）
+            d["llmCost"] = dict(self.llm_cost)
         return d
 
     def input_fingerprints(self):
@@ -368,8 +437,13 @@ def signoff_state(work, current_hash):
 def append_cost(work, stage, wall_s, **extra):
     """work/cost.jsonl —— 每 stage 一行实测（排期公式从没被验证过，这是它的对照）。"""
     os.makedirs(str(work), exist_ok=True)
+    # 调用方传 run_id（Python 命名习惯），落盘统一成 camelCase 的 runId：
+    # read_cost / render_report 按 "runId" 过滤，两边拼写不一致的话过滤永远读不到（实测踩过）。
+    rid = extra.pop("run_id", extra.pop("runId", None))
     row = dict(at=time.time(), atText=time.strftime("%Y-%m-%d %H:%M:%S"),
                stage=str(stage), wall_s=round(float(wall_s), 3))
+    if rid:
+        row["runId"] = str(rid)
     for k, v in extra.items():
         if v is not None:
             row[k] = v
@@ -381,7 +455,17 @@ def append_cost(work, stage, wall_s, **extra):
     return p
 
 
-def read_cost(work):
+def read_cost(work, run_id=""):
+    """读 work/cost.jsonl；给了 run_id 就只回**这一轮**的行。
+
+    为什么要过滤：cost.jsonl 是跨运行追加的（--resume / 改一句重渲 / 反复迭代都
+    往同一个 work/ 写）。报告里的「三、耗时台账」若把历史全部加起来，一个迭代了
+    十几次的工程会得到一张「合计 8 分钟」的账单，而本次运行实际只有 40 秒——
+    数字看着精确、含义却是错的（实测同一 work 连跑三次：合计 47.4s，本次约 24s）。
+
+    旧台账没有 runId 字段（升级前写的）：这时**不过滤**，由调用方在报告里注明
+    「含历史运行」，而不是假装干净地算出一个小数字。
+    """
     p = os.path.join(str(work), "cost.jsonl")
     rows = []
     try:
@@ -396,7 +480,27 @@ def read_cost(work):
                     continue
     except OSError:
         return []
-    return rows
+    want = str(run_id or "").strip()
+    if not want or not rows:
+        return rows
+    # 有 runId 的行才算"可归因"。全是旧格式（没有 runId）时不过滤，
+    # 由调用方在报告里注明"含历史运行"——那比假装算出一个干净的小数字诚实。
+    if not any(isinstance(r, dict) and r.get("runId") for r in rows):
+        return rows
+    return [r for r in rows
+            if isinstance(r, dict) and str(r.get("runId") or "").strip() == want]
+
+
+def _cost_run_ids(rows):
+    """台账里出现过的 runId（按首次出现顺序）。给报告判断「这一轮有没有信息」。"""
+    out = []
+    for r in rows:
+        if not isinstance(r, dict):
+            continue
+        rid = str(r.get("runId") or "").strip()
+        if rid and rid not in out:
+            out.append(rid)
+    return out
 
 
 # ---------------------------------------------------------------- 报告
@@ -412,6 +516,24 @@ def _fmt_s(sec):
         return "%dm%02ds" % (int(m), int(s))
     h, m = divmod(m, 60)
     return "%dh%02dm" % (int(h), int(m))
+
+
+def merge_status(statuses):
+    """多行合成一行时的状态合并：fail > skipped > pass，取**最坏档**。
+
+    为什么必须是这个顺序：G1 的判据由 G9 与 G13 两行承载。旧实现写成"两行都 pass
+    才 pass，否则只要有一行 skipped 就 skipped"，于是 G9=fail 且 G13=skipped 时整行
+    显示 skipped——**实测过的判据被"没执行"吞掉**，报告结论把"查了没过"说成"没查"，
+    用户会去补跑而不是修问题。fail 必须压过 skipped，skipped 压过 pass。
+    不认识的状态值按 fail 处理（与报告其余部分"未知状态按 fail 计"同口径，fail-closed）。
+    """
+    worst = OK
+    for st in statuses:
+        if st == FAIL or st not in (OK, SKIP):
+            return FAIL
+        if st == SKIP:
+            worst = SKIP
+    return worst
 
 
 def render_report(work, out=None):
@@ -431,14 +553,19 @@ def render_report(work, out=None):
     # counts[FAIL] / counts[SKIP] —— 于是 "status": "warn"（或大小写写错、null）
     # 的条目在矩阵里照样列出来，结论却写"所有门禁本次都执行且通过"。
     # 这正是本模块开头要防的"看起来干净、其实没在查"，所以未知状态一律按 fail 计。
-    bad_items = 0
+    # 两个坏条目计数器必须分开：非 dict 的垃圾**没有 status 可读**，三种计数
+    # 一个都进不去；status 不认识的条目则已经按 fail 计入 counts[FAIL]。以前把
+    # 两类合并成一个 bad_items，又在结论里从 counts[FAIL] 里减掉整个 bad_items——
+    # 把没计入的也扣了："未判定"被双算，真 fail 条数会少报甚至减成负数。
+    bad_entries = 0     # 根本不是 JSON 对象：无法判定，三种计数都不含它
+    bad_status = 0      # 是对象但 status 不是三档：已按 fail 计入 counts[FAIL]
     for x in items:
         if not isinstance(x, dict):
-            bad_items += 1
+            bad_entries += 1
             continue
         st = x.get("status")
         if st not in (OK, FAIL, SKIP):
-            bad_items += 1
+            bad_status += 1
             counts[FAIL] += 1
             continue
         counts[st] += 1
@@ -466,9 +593,9 @@ def render_report(work, out=None):
              % time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(g.get("at") or time.time())))
     L.append("| 门禁合计 | pass %d · fail %d · skipped %d |"
              % (counts.get(OK, 0), counts.get(FAIL, 0), counts.get(SKIP, 0)))
-    if bad_items:
-        L.append("| 账本损坏条目 | %d 条（status 不是 pass/fail/skipped）——按 fail 计 |"
-                 % bad_items)
+    if bad_entries or bad_status:
+        L.append("| 账本损坏条目 | %d 条（非对象 %d 条不计入三档；status 不认识 %d 条按 fail 计） |"
+                 % (bad_entries + bad_status, bad_entries, bad_status))
     L.append("| 人工签核 | %d/%d 有效 |" % (signed_n, len(GATE_ORDER)))
     L.append("")
     L.append("## 一、门禁矩阵")
@@ -488,6 +615,42 @@ def render_report(work, out=None):
                         (x.get("detail") or "-").replace("|", "\\|")))
     else:
         L.append("（没有门禁记录：先跑 `--stage qa`）")
+    # G1–G3 是**方法论分组**（见 references/quality-gates.md 的两套编号说明），账本里没有
+    # 独立条目：它们的判据分别落在其它行上。交付要求"G0–G16 全部有明确状态"，所以这里
+    # 显式写出归属与现状，而不是让读者以为漏了三行。
+    _by_id = {}
+    for x in items:
+        if isinstance(x, dict) and x.get("id"):
+            _by_id[str(x["id"])] = x
+
+    def _st_of(gid):
+        it = _by_id.get(gid)
+        return (it or {}).get("status") or "skipped"
+
+    L.append("")
+    L.append("### G1–G3 的归属（方法论分组，不是账本漏项）")
+    L.append("")
+    L.append("| 方法论门禁 | 账本承载行 | 状态 |")
+    L.append("|---|---|---|")
+    # G1 由 G9 + G13 两行承载，合成规则见 merge_status：fail > skipped > pass。
+    # 以前写成"两行都 pass 才 pass，否则只要有一行 skip 就 skipped"，于是
+    # G9=fail + G13=skipped 时整行被算成 skipped——查了没过的判据被"没执行"吞掉，
+    # 报告结论会把人引去补跑而不是修问题。文案只列真进账本的承载行：
+    # selfcheck 金帧用例是离线检查、不在账本里，写进"账本承载行"会让读者以为
+    # 它的结果已经计进这一格的状态（实际根本没读）。
+    L.append(("| G1 帧级（确定性 / 单帧预算 / 元素存在性） | `G9` 帧级深检 + `G13` 版式文字冲突 | **%s** |"
+              % merge_status((_st_of("G9"), _st_of("G13")))))
+    L.append("| G2 静帧目检（母版预览） | 人工签核的 `stills` 闸 | **%s** |"
+             % (state.get("stills", {}).get("status") or SKIP))
+    # G3 的状态只取 G5（响度 / 真峰）——文案必须与实现一致：以前还宣称
+    # "sfxkit.qc + tools/audio_similarity.py"参与判定，但账本状态根本没读这两项，
+    # 用户会以为音效与音频同质化也过了门禁。做不到的项从文案删掉，不借别的检查充数。
+    L.append("| G3 音频（音效 / 混音 / 母带） | `G5` 响度 / 真峰 | **%s** |"
+             % _st_of("G5"))
+    L.append("")
+    L.append("> 口径：G1/G2/G3 是「查什么」的方法论分组；账本按「哪一步判」编号，"
+             "所以它们没有独立条目。上面三行把它们**映射到真正承载判据的行**，"
+             "状态取该行的实际结果——不是补出来的假行。")
     L.append("")
     L.append("## 二、人工签核")
     L.append("")
@@ -506,8 +669,21 @@ def render_report(work, out=None):
     L.append("")
     L.append("## 三、耗时台账（`work/cost.jsonl` 实测，非估算）")
     L.append("")
-    rows = read_cost(work)
+    _all_cost = read_cost(work)
+    rows = read_cost(work, g.get("runId") or "")
+    _stale_rows = not any(isinstance(r, dict) and r.get("runId") for r in rows)
+    # 作用域外还有几次运行，也在报告里点名：让读报告的人知道"小数字不是漏统计"。
+    _other_runs = [r for r in _cost_run_ids(_all_cost)
+                   if r != str(g.get("runId") or "")]
     if rows:
+        if not _stale_rows and _other_runs:
+            L.append("> 注：work/cost.jsonl 里还有 %d 次历史运行（%s），下表只统计本次运行 %s。"
+                     % (len(_other_runs), "、".join("`%s`" % x for x in _other_runs[:4]),
+                        "`%s`" % (g.get("runId") or "-")))
+            L.append("")
+        if _stale_rows:
+            L.append("> 注：这批记录里没有 runId 字段（升级前的旧台账），下表是**全部历史运行**的合计，不等于本次运行耗时。")
+            L.append("")
         L.append("| stage | 墙钟 | 备注 |")
         L.append("|---|---|---|")
         total = 0.0
@@ -522,6 +698,55 @@ def render_report(work, out=None):
     else:
         L.append("（还没有台账：首次运行或未接入 cost.jsonl）")
     L.append("")
+    # ---- advisory 门禁（G16）：单独一节，fail 不阻断交付但必须给修法 ----
+    # 数据源是 gates.json 的 llmCost 块（render.py 的 _qa_llm_cost_gate 写进去）。
+    # 没有这一块时退化成读账本条目本身——报告至少要说清"G16 是什么状态"。
+    adv_fail = sum(1 for x in items
+                   if isinstance(x, dict) and x.get("status") == FAIL
+                   and x.get("id") in ADVISORY_GATES)
+    lc = g.get("llmCost") or {}
+    L.append("## 三·五、G16 LLM 成本（advisory：不阻断成片）")
+    L.append("")
+    if not lc and not any(isinstance(x, dict) and x.get("id") in ADVISORY_GATES
+                          for x in items):
+        L.append("（账本里没有 G16：本次没跑 --stage qa，或 llmroute.py 缺失——"
+                 "**skipped != 通过**）")
+    else:
+        if lc.get("status"):
+            L.append("| 项 | 值 |")
+            L.append("|---|---|")
+            L.append("| 结论 | **%s** |" % lc.get("status"))
+            m = lc.get("metrics") or {}
+            for key, label in (("inputTokens", "输入 token"), ("cacheHitTokens", "命中 token"),
+                               ("cacheHitRate", "加权命中率"), ("cacheableRatio", "可缓存前缀占比"),
+                               ("warmCalls", "命中过的调用数"), ("modelCalls", "模型调用数"),
+                               ("outputTokens", "输出 token"), ("outputBudget", "输出预算")):
+                if m.get(key) is not None:
+                    val = m[key]
+                    if key in ("cacheHitRate", "cacheableRatio"):
+                        val = "%.1f%%" % (float(val) * 100.0)
+                    L.append("| %s | %s |" % (label, val))
+            if lc.get("durationSec"):
+                L.append("| 片长 | %.1f s |" % float(lc["durationSec"]))
+            L.append("")
+            if lc.get("thresholds"):
+                th = lc["thresholds"]
+                L.append("> 阈值：可缓存占比/命中率 ≥ %.0f%% · output 预算 %s + %s/分钟 · "
+                         "旧内容记录 %s"
+                         % (float(th.get("cacheHitMin") or 0) * 100.0,
+                            th.get("outputBudgetBase"), th.get("outputBudgetPerMinute"),
+                            "fail" if th.get("staleIsFail") else "skipped"))
+                L.append("")
+        fixes = lc.get("fixes") or []
+        if fixes:
+            L.append("**可执行修复建议**（G16 fail 不阻断交付，但下一条片前必须处理）：")
+            L.append("")
+            for i, f in enumerate(fixes, 1):
+                L.append("%d. %s" % (i, f))
+            L.append("")
+        elif lc.get("status") == "pass":
+            L.append("成本结构达标：可缓存前缀占比与命中率都在阈值内，输出未超预算。")
+            L.append("")
     if g.get("bypassed"):
         L.append("## 四、本次绕过的门禁（留痕，不是通过）")
         L.append("")
@@ -543,16 +768,24 @@ def render_report(work, out=None):
             why = "%s 读不出来 / 里面 0 条门禁（JSON 损坏或并发写坏）" % gj
         L.append("- **未判定**：%s。**这不等于通过**——先跑 --stage qa（或 --stage all）"
                  "产出真实门禁再交付。" % why)
-    elif counts.get(FAIL) - bad_items > 0:
+    elif counts.get(FAIL) - bad_status - adv_fail > 0:
         # counts[FAIL] 里含坏条目（上面按 fail 计）。真 fail 与"账本坏了"必须分开说：
         # 只有坏条目时不能宣称"查了没过"，那会把人引去修不存在的判据问题。
+        # 扣减只用**确实计入 counts[FAIL]** 的 bad_status；非对象条目从没计入，
+        # 再扣一次就会把"未判定"双算（真 fail 数少报，极端时减成负数）。
         L.append("- **未通过**：fail %d 项，按上表逐条修，别宣称完成。"
-                 % (counts.get(FAIL) - bad_items))
-    elif bad_items:
+                 % (counts.get(FAIL) - bad_status - adv_fail))
+    elif bad_entries or bad_status:
         # 条目损坏 / 状态值不认识：既不能算"通过"，也不该说成"查了没过"。
-        L.append("- **未判定**：账本里有 %d 条损坏的记录（不是合法 dict 或 status 不是 "
-                 "pass/fail/skipped），无法判断这些门禁到底查没查、过没过。"
-                 "**这不等于通过**——重跑 --stage qa 重新产出账本。" % bad_items)
+        L.append("- **未判定**：账本里有 %d 条损坏的记录（非对象 %d 条 / status 不认识 "
+                 "%d 条），无法判断这些门禁到底查没查、过没过。"
+                 "**这不等于通过**——重跑 --stage qa 重新产出账本。"
+                 % (bad_entries + bad_status, bad_entries, bad_status))
+    elif adv_fail:
+        # advisory fail 不阻断交付，但绝不能写成"全部通过"：它是"片能交，账要修"。
+        L.append("- **有条件通过**：advisory 门禁 fail %d 项（不阻断成片，但必须按"
+                 "「G16 成本修复建议」逐条修或显式接受）。skip %d 项。"
+                 % (adv_fail, counts.get(SKIP)))
     elif counts.get(SKIP):
         L.append("- **有条件通过**：skipped %d 项（明确没执行），交付时必须逐项说明原因。"
                  % counts.get(SKIP))
@@ -592,17 +825,12 @@ def _atomic_json(path, obj):
 
 
 def _setup_stdio():
-    """重定向到管道/文件时切 UTF-8：Windows 默认代码页是 GBK，中文与 →/—/✓ 会乱码
-    甚至 UnicodeEncodeError。与 render.py / studio.py 同一口径。
+    """输出被重定向时切 UTF-8（唯一实现在 stdio_setup，见该模块头注释）。
 
     只在 __main__ 里调用：本模块被 render.py import，模块级改 stdout 会污染调用方。
     """
-    import sys as _sys
-    for stream in (_sys.stdout, _sys.stderr):
-        try:
-            stream.reconfigure(encoding="utf-8", errors="replace")
-        except Exception:                                   # noqa: BLE001
-            pass
+    from stdio_setup import setup_stdio
+    setup_stdio()
 
 
 if __name__ == "__main__":

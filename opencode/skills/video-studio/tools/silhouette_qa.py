@@ -76,7 +76,7 @@ B 的基准是四角中位数：浅色主题整屏 bg→bg2 渐变本身就可�
 
 CLI（没有 --styles：STYLE_IDS 是空元组，按风格 ID 选已经无意义）
 ------------------------------------------------------------------------------------------
-    python tools/silhouette_qa.py [--designs 3] [--seed 1] [--brief "题材/要求"]
+    python <SKILL_DIR>/tools/silhouette_qa.py [--designs 3] [--seed 1] [--brief "题材/要求"]
                                   [--design-json PATH]
                                   [--scenes hero,list,stat]
                                   [--frames 0.05,0.5,0.9]
@@ -98,7 +98,7 @@ CLI（没有 --styles：STYLE_IDS 是空元组，按风格 ID 选已经无意义
                      ① 不同设计之间可区分（PASS）
                      ② 同一设计重复渲染逐像素一致（PASS，确定性）
                      ③ 负控制：同一设计自己跟自己比必须 FAIL（否则门禁恒真，等于没门禁）
-                     全过退出 0，任一不过退出 1。ci_check 会调用它。
+                     全过退出 0，任一不过退出 1。selfcheck 会调用它。
 
 依赖：stdlib + numpy + Pillow + 同仓库的 designkit / stylekit / filmkit / scenes
 （项目已有依赖，无新增）；不依赖 TTS / ffmpeg / 网络，纯本地渲染。
@@ -270,7 +270,7 @@ def _sha1_file(path):
 
 
 def _rel(path):
-    """尽量把路径写成相对仓库根的 posix 形式（JSON 要跨机器可读）。"""
+    """尽量把路径写成相对技能根的 posix 形式（JSON 要跨机器可读）。"""
     try:
         rel = os.path.relpath(os.path.abspath(str(path)), ROOT)
     except ValueError:                                      # 跨盘符
@@ -1163,8 +1163,8 @@ def main(argv=None):
         description="跨设计剪影可区分检查 S13（离线检查，不进 render.py 的 gate matrix；"
                     "三值化后比结构指标。没有 --styles：技能不提供内置"
                     "风格表（stylekit.STYLE_IDS 为空），输入改为现场采样的设计。",
-        epilog="例：python tools/silhouette_qa.py --designs 4 --json；"
-               "python tools/silhouette_qa.py --selftest")
+        epilog="例：python <SKILL_DIR>/tools/silhouette_qa.py --designs 4 --json；"
+               "python <SKILL_DIR>/tools/silhouette_qa.py --selftest")
     ap.add_argument("--designs", type=int, default=DEFAULT_DESIGNS,
                     help="现场采样几个设计两两比较（>=2，缺省 %d）" % DEFAULT_DESIGNS)
     ap.add_argument("--seed", default=str(DEFAULT_SEED),

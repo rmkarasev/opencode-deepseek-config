@@ -61,12 +61,9 @@ DEFAULT_TARGET_TP = -2.2     # AAC 会抬高真峰 0.5~1.1 dB，见 filmkit.loud
 
 
 def _utf8_stdout():
-    """Windows 控制台默认 GBK：打印中文/子进程回显会抛 UnicodeEncodeError。"""
-    for stream in (sys.stdout, sys.stderr):
-        try:
-            stream.reconfigure(encoding="utf-8", errors="replace")
-        except Exception:                 # noqa: BLE001 —— 老 Python / 非 tty 直接跳过
-            pass
+    """输出被重定向时切 UTF-8（唯一实现在 stdio_setup，见该模块头注释）。"""
+    from stdio_setup import setup_stdio
+    setup_stdio()
 
 
 def log(msg):
@@ -378,21 +375,67 @@ def st_silent(work, footage, force=False):
     return str(dst)
 
 
+AUDIO_NORM_CACHE = "audio_norm.json"    # 复用判据的 sidecar（与 audio_norm.wav 同目录）
+
+
+def _stat_sig(path):
+    """输入/产物的"变没变"指纹：返回 [size, mtime_ns]；读不到返回 None。"""
+    try:
+        st = os.stat(str(path))
+    except OSError:
+        return None
+    return [int(st.st_size), int(st.st_mtime_ns)]
+
+
 def st_audio(work, mix_name, target_i, target_tp, force=False):
-    """mix.wav -> audio_norm.wav（两遍 loudnorm）。成败都要明确。"""
+    """mix.wav -> audio_norm.wav（两遍 loudnorm）。成败都要明确。
+
+    复用一个已有 audio_norm.wav 的前提是「输入与归一参数都没变」：st_silent 会核对帧数，
+    这里此前只判 dst.exists()。实测 mix.wav 变长、或改了 --target-i / --target-tp 之后，
+    仍然打印"复用"并返回上一版音轨——成片音画与响度都还是旧的，日志里却看不出问题。
+    判据写进 sidecar（audio_norm.json）：没 sidecar 的旧产物一律重跑，宁可多付一次
+    两遍 loudnorm 的时间，也不把"验不了"当成"没变"。
+    """
     work = Path(work)
     mix = work / mix_name
     if not mix.exists():
         raise SystemExit("[compose] 缺 %s（先跑 footage.py --stage mix）" % mix)
     dst = work / "audio_norm.wav"
+    side = work / AUDIO_NORM_CACHE
+    want = {"mix": mix.name, "mix_sig": _stat_sig(mix),
+            "target_i": round(float(target_i), 6), "target_tp": round(float(target_tp), 6),
+            "out_sig": _stat_sig(dst)}
+    cached = _load_json(side)
     if dst.exists() and not force:
-        log("  [audio] 复用 %s" % dst.name)
-        return str(dst)
+        if (isinstance(cached, dict) and cached.get("mix") == want["mix"]
+                and cached.get("mix_sig") == want["mix_sig"]
+                and cached.get("target_i") == want["target_i"]
+                and cached.get("target_tp") == want["target_tp"]
+                and cached.get("out_sig") == want["out_sig"]):
+            log("  [audio] 复用 %s（mix 与 target I/TP 均未变）" % dst.name)
+            return str(dst)
+        why = []
+        if not isinstance(cached, dict):
+            why.append("没有 sidecar（旧版产物，无法确认输入是否相同）")
+        else:
+            if cached.get("mix") != want["mix"]:
+                why.append("混音文件从 %r 换成 %r" % (cached.get("mix"), want["mix"]))
+            if cached.get("mix_sig") != want["mix_sig"]:
+                why.append("mix.wav 的 size/mtime 变了")
+            if cached.get("target_i") != want["target_i"]:
+                why.append("target I 从 %r 改成 %r" % (cached.get("target_i"), want["target_i"]))
+            if cached.get("target_tp") != want["target_tp"]:
+                why.append("target TP 从 %r 改成 %r" % (cached.get("target_tp"), want["target_tp"]))
+            if cached.get("out_sig") != want["out_sig"]:
+                why.append("audio_norm.wav 被外部改动过（size/mtime 对不上）")
+        log("  [audio] 不复用 %s：%s；重跑两遍 loudnorm" % (dst.name, "、".join(why) or "判据不一致"))
     af = K.loudnorm_two_pass(str(mix), target_i=target_i, target_tp=target_tp)
     if not af:
         raise SystemExit("[compose] loudnorm 测量失败（全静音或音频坏）：%s" % mix)
     _run([K.FFMPEG, "-hide_banner", "-v", "error", "-y", "-i", str(mix), "-af", af,
           "-ar", "48000", "-ac", "2", str(dst)])
+    want["out_sig"] = _stat_sig(dst)
+    _write_json(side, want)                 # sidecar 原子写（tmp + os.replace），下次据此判复用
     log("  [audio] 两遍 loudnorm -> %s（I=%.1f / TP=%.1f）" % (dst.name, target_i, target_tp))
     return str(dst)
 
@@ -439,14 +482,30 @@ def st_compose(footage, work, out, spec, args):
     if vd <= 0 or ad <= 0:
         raise SystemExit("[compose] 读不到底片/音轨时长（%.3f / %.3f）" % (vd, ad))
     fps = float((footage.get("video") or {}).get("fps") or 30)
+    # 输出时长取底片与音轨中**较长**的那个：以前固定 -t ad，音轨比画面短时会静默裁掉
+    # 视频尾部（日志、退出码一切正常）。音轨更长时 tpad 补帧；音轨更短时按画面出，
+    # 并且必须显式说一声——"画面被截断"不能靠用户看出片才发现。
     pad = max(0.0, ad - vd)
+    out_dur = max(vd, ad)
+    if ad < vd - 1.0 / max(fps, 1e-9):
+        log("  [audio WARN] 音轨 %.3fs 比画面 %.3fs 短 %.3fs（> 1 帧）：mix.wav 可能没覆盖全片；"
+            "按画面时长 %.3fs 输出（-t %.3fs），尾部会是静音"
+            % (ad, vd, vd - ad, out_dur, out_dur))
     chain = ["[0:v]fps=%g,format=yuv420p%s[base]"
              % (fps, (",tpad=stop_mode=clone:stop_duration=%.3f" % pad) if pad > 0.01 else "")]
     cur = "base"
     for i, ly in enumerate(layers, start=1):
         span = ly["end"] - ly["start"]
         fade = min(ly["fade"], span / 2.0)
-        sub = ["format=rgba", "trim=0:%.3f" % span,
+        # 图层定位：单帧 PNG 先 loop 成长流，再在**图层自己的绝对时间轴**上 trim 出
+        # [start, end)，最后整体平移到 start。三种写法里只有这一种在大偏移上还活着：
+        # 旧的 "trim=0:span,setpts=PTS-STARTPTS+start/TB"（先把 PTS 直接推到 start）
+        # 在 concat 出来的底片上，偏移 ≥ 约 289s 的图层会被 ffmpeg **静默丢弃**
+        # （实测 285s 还在、289s 消失，日志照样写"N 层已叠"、审计 0 error）。
+        # fade 用平移后的绝对时间，与 overlay 的 enable 同一时间基准。
+        sub = ["format=rgba",
+               "loop=loop=-1:size=1:start=0",
+               "trim=start=%.3f:end=%.3f" % (ly["start"], ly["end"]),
                "setpts=PTS-STARTPTS+%.3f/TB" % ly["start"]]
         if fade > 0:
             sub.append("fade=t=in:st=%.3f:d=%.3f:alpha=1" % (ly["start"], fade))
@@ -459,9 +518,23 @@ def st_compose(footage, work, out, spec, args):
     sub_ass = spec.get("subtitle")
     ap = (work / sub_ass) if sub_ass else None
     if ap is not None and ap.exists():
-        chain.append("[%s]ass=filename='%s',format=yuv420p[vout]" % (cur, ap.name))
+        # 绝对路径也行：转义后进滤镜串（盘符冒号 / [ ] , ; 会被解析成选项边界，
+        # 只写 ap.name 时文件名带这些字符就崩）。转义实现只有一份：filmkit.escape_filter_path。
+        # 单引号路径必须绕开（滤镜串无法表达 '，见 filmkit.filter_safe_path）：
+        # 含引号时先复制到 work 下的安全名，再引用副本。
+        safe_ap = K.filter_safe_path(ap, staging_dir=str(work))
+        chain.append("[%s]ass=filename='%s',format=yuv420p[vout]"
+                     % (cur, K.escape_filter_path(safe_ap)))
         vf_cwd = str(ap.parent)
+    elif ap is not None:
+        # 声明了 subtitle 却找不到文件 = 契约错误，必须 exit 2（与"缺图层 png"同口径）。
+        # 以前这里静默走"不烧字幕"分支：成片照出、退出码 0、日志里一个字都没有——
+        # 用户在成片里找不到字幕，报告里也找不到原因。
+        log("  [契约错误] overlay.json 声明了 subtitle=%r，但 %s 不存在" % (sub_ass, ap))
+        raise SystemExit(2)
     else:
+        # 没声明 subtitle 是合法的"干净画面"（剪映素材盘 / 自行配字幕），明确说一声
+        log("  [subtitles] overlay.json 未声明 subtitle：本次不烧字幕")
         chain.append("[%s]format=yuv420p[vout]" % cur)
         vf_cwd = str(work)
     cmd = [K.FFMPEG, "-hide_banner", "-v", "error", "-y", "-i", str(silent)]
@@ -473,8 +546,12 @@ def st_compose(footage, work, out, spec, args):
     cmd += ["-filter_complex", ";".join(chain),
             "-map", "[vout]", "-map", "%d:a" % audio_idx,
             "-c:v", "libx264", "-crf", str(args.crf), "-preset", args.preset,
-            "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k",
-            "-ar", "48000", "-ac", "2", "-t", "%.3f" % ad,
+            "-pix_fmt", "yuv420p",
+            # 输出端钉 CFR：底片是 concat 出来的，帧间隔并非严格 1/fps（实测 avg 29.898），
+            # 不钉就会交付"标称 30fps、实际 29.9"的片子。
+            "-r", "%g" % fps, "-fps_mode", "cfr",
+            "-c:a", "aac", "-b:a", "192k",
+            "-ar", "48000", "-ac", "2", "-t", "%.3f" % out_dur,
             "-movflags", "+faststart", str(out)]
     out.parent.mkdir(parents=True, exist_ok=True)
     _run(cmd, cwd=vf_cwd)
@@ -487,15 +564,26 @@ def st_compose(footage, work, out, spec, args):
 
 
 def st_qa(out, work, args):
-    """调 qa_frames 做帧级深检；素材线硬切用 --shots 传切点，避免误报闪烁。"""
+    """调 qa_frames 做帧级深检；素材线硬切用 --shots 传切点，避免误报闪烁。
+
+    两处口径必须对齐（都是实测踩出来的）：
+      · 切点取 shot_start（画面真正切的时间），不是 start（旁白起）。两者差一个 lead，
+        默认 0.30s，而 qa_frames 的白名单窗口只有 ±0.12s —— 取 start 会让**每一个**
+        硬切都落在窗外、降级机制等于不存在（实测 190/190 未命中）。
+      · work/cues.json 存在就透传：作者登记的视觉事件（闪白/震屏）要靠它解释，
+        不传的话"声明过的设计事件"照样记 error。
+    """
     work = Path(work)
     tl = _load_json(work / "timeline.json") or {}
     rows = tl.get("lines") or []
-    shots = [round(float(r["start"]), 3) for r in rows[1:]]
+    shots = [round(float(r.get("shot_start", r["start"])), 3) for r in rows[1:]]
     shots_json = work / "shot_cuts.json"
     _write_json(shots_json, shots)
     cmd = [sys.executable, os.path.join(HERE, "qa_frames.py"), str(Path(out).resolve()),
            "--shots", str(shots_json), "--out", str(work / "qa" / "deep.json")]
+    cues_json = work / "cues.json"
+    if cues_json.exists():
+        cmd += ["--cues", str(cues_json)]
     # 必须显式 utf-8：子进程输出是 UTF-8，Windows 默认按 GBK 解码会出乱码
     p = subprocess.run(cmd, capture_output=True, text=True,
                        encoding="utf-8", errors="replace")

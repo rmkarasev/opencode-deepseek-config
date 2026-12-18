@@ -73,9 +73,15 @@
       for (var i = 0; i < all.length; i++) {
         var q = all[i];
         var L = life.get(q.key);
-        if (!L) { L = { text: q.text, group: q.group, first: T, last: T, n: 0 }; life.set(q.key, L); }
+        if (!L) { L = { text: q.text, group: q.group, first: T, last: T, n: 0, run: 0, maxRun: 0, prev: null }; life.set(q.key, L); }
         L.last = T;
         L.n += 1;
+        // 连续段跟踪：「一闪而过」判的是**最长一段连续可见时长**。只数总点数会把
+        // 间隔一个采样点就算作连续（0.45s 也数成 3 点 × 0.2s = 0.6s，于是永远不报）。
+        if (L.prev !== null && T - L.prev > dt * 1.5) L.run = 0;
+        L.run += 1;
+        if (L.run > L.maxRun) L.maxRun = L.run;
+        L.prev = T;
         if (q.x0 < -6 || q.x1 > F.W + 6 || q.y0 < -6 || q.y1 > F.H + 6) {
           var k = nameOf(q);
           var o = off.get(k);
@@ -109,13 +115,16 @@
 
     var brief = [];
     life.forEach(function (L, key) {
-      /* 可见时长 = 被采到的点数 × 步长。不能再用 last - first + dt（首末跨度）：
-       * 同一个 key 如果在两段互不相连的时间各闪 0.1 s（比如 t=0 与 t=5.9 各一次），
-       * 跨度会把 0.2 s 的闪烁算成 6.1 s 的可见时长而漏报。连续出现时两种算法等价
-       * （点数 = 跨度/dt + 1），所以换成 n*dt 只影响"分散出现"这一类，判据更严格也
-       * 更符合文档写的"可见时长"。 */
-      var d = L.n * dt;
-      if (d < 0.6) brief.push({ at: r2(L.first), dur: r2(d), el: (L.group || key) + '「' + short(L.text) + '」' });
+      /* 可见时长取**最长一段连续可见**的采样点数 × 步长（maxRun * dt）。
+       * 不用 (maxRun - 1) * dt：那是"首末样点跨度"的下界，一段**正好 0.6 s 可见**的
+       * 文字在 dt=0.2 时会被采到 3 个点，(3-1)*0.2=0.4 < 0.6 → 被误报成"一闪而过"。
+       * 每个样点代表它以起点为中心、宽 dt 的一个观察窗口，maxRun*dt 天然带一个 dt 的
+       * 量化余量：0.6 s 恰好可见时 maxRun*dt >= 0.6，不会误报；真正短于 0.6 s 的段
+       * 仍然落在阈值下。（旧注释承诺"总可见时长也过一遍、取更严者"，但算出来的 d
+       * 从未被使用，等于没实现——这里删掉 d，判据统一成上面的 maxRun*dt。）
+       * 不用 last - first（首末跨度）：t=0 与 t=5.9 各闪 0.1 s 会被算成 6.1 s。 */
+      var runDur = Math.max(0, L.maxRun * dt);
+      if (runDur < BRIEF_S) brief.push({ at: r2(L.first), dur: r2(runDur), el: (L.group || key) + '「' + short(L.text) + '」' });
     });
 
     var drawn = new Set(F.drawnKeys());

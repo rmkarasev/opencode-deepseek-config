@@ -16,7 +16,8 @@ the stricter instruction. Routing tables and fallback chains live in
 4. **Run independent work in parallel.** Fire multiple independent reads,
    searches, and fetches in a single batch.
 5. **Respect role boundaries.** Read-only agents (`oracle`, `reviewer`,
-   `explore`, `librarian`) never modify files; they report findings as text.
+   `explore`, `librarian`) never modify source files; they report findings as
+   text. `explore` may write only `.opencode/codemap.md`, its codemap cache.
 6. **Don't create files unless asked.** Never proactively create documentation,
    README files, or any new file without explicit user request.
 7. **Right-size the thinking tier to the task.** Thinking off for routing,
@@ -88,8 +89,8 @@ the stricter instruction. Routing tables and fallback chains live in
 - **Size the scope first.** 2+ steps, multi-file, or architectural changes
   require `planner` first — never go straight to implementation.
 - **BACKGROUND FIRST.** Independent subtasks dispatch in parallel, in the
-  background. Since v2.3.0 every `task` delegation runs in the background: the
-  call returns a `sessionID` immediately and the child reports back to the
+  background. Since v2.3.0 every `subagent` delegation runs in the background:
+  the call returns a `sessionID` immediately and the child reports back to the
   parent when it goes idle. `OPENCODE_EXPERIMENTAL_BACKGROUND_SUBAGENTS` is
   obsolete — there is no foreground-only path to fall back to.
 - **Delegate, don't do.** Delegate whenever delegation overhead is smaller than
@@ -231,7 +232,7 @@ Otherwise pick the best default, state the assumption you made, and proceed.
 Ask one question at a time, preferring multiple choice (see the `grilling`
 skill).
 
-If a requested approach will clearly cause problems or contradict established
+If a requested approach will cause problems or contradict established
 patterns, say so before executing:
 
 > I notice [observation]. This may cause [problem] because [reason].
@@ -295,13 +296,14 @@ every other agent uses the local equivalent.
   off by not listing it (the `"*"` deny above the allowlist does the work).
 - **Frontmatter is v2-native everywhere.** Agent files carry only `model`,
   `request`, `system`, `description`, `mode`, `hidden`, `color`, `steps`,
-  `disabled`, `permissions`. The v1 spellings (`name`, `options`,
-  `permission`, top-level `temperature`) are never written: any one of them
-  flips that agent onto v2's V1→V2 migration path. `permissions` is an array of
+  `disabled`, `permissions`. The v1 spellings (`options`, `permission`,
+  top-level `temperature`) are never written: any one of them flips that agent
+  onto v2's V1→V2 migration path. `permissions` is an array of
   `{action, resource, effect}` in evaluation order, and the v2 action names are
-  `shell`/`subagent`/`edit` (not `bash`/`task`/`write`). `variant` is not an
-  agent key — select a thinking tier with the model suffix
-  (`deepseek/deepseek-flash#high`).
+  `shell`/`subagent`/`edit` (not `bash`/`task`/`write`). 2.4.3+ also accepts
+  `name` as an agent-ID override; `variant` is folded into the model suffix.
+  This repo keeps the ID in the filename and the thinking tier in the suffix
+  (`deepseek/deepseek-flash#high`), so neither is written.
 
 ## Self-Verification
 
@@ -352,5 +354,11 @@ change.
   Routing table: `agents/orchestrator.md`.
 
 Context compression is **built-in only** — there is no DCP plugin. Compaction
-fires at `limit.input - compaction.buffer` (131072 − 16000 = 115,072 tokens),
-configured with v2-native keys in `opencode.jsonc`.
+fires at `limit.input - compaction.buffer` (616000 − 65536 = 550,464 tokens,
+~55.05% of the 1M window) and keeps a verbatim `keep.tokens` tail of 98560.
+The formula comes from the deepseek-harness v0.3.0-rc.4 compaction-basic policy
+(`threshold = min(floor(W×0.8), W−O−65536)`, `retain = floor((W−O)×0.16)`) with
+W/O taken from the DeepSeek API limits (1M context / 384K max output); harness's
+own default request output cap and opencode 2.6.3's output clamp are both
+256,000, so `limit.output` above 256,000 does not take effect. Configured with
+v2-native keys in `opencode.jsonc`.

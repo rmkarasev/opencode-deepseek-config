@@ -488,6 +488,25 @@ def _text_w(text, size, weight, th):
     return got
 
 
+def _text_advance(text, size, weight, th, tracking=0.0):
+    """一段文字画出去时的**推进量**（含字距），与 _draw_text 的光标推进完全一致。
+
+    为什么必须有这一个函数：`_draw_text` 开字距时每个字推进 `字宽 + tracking`，
+    而"把文字拆成两段分别画"（逐字显现、数字+单位、引文+出处）的调用方必须用同一个
+    口径算下一段的起点。以前两处各写各的——一处用 `_text_w(seg)`（**不含字距**）——
+    结果正在淡入的那个字压在前一个字上：tracking=7.0 px、8 字行实测重叠 56 px，
+    肉眼就是"最后两个字瞬间重合，随后又变好"。把这个口径收成一个函数，
+    以后再有第三个拆分调用点也不会重新踩一遍。
+    """
+    if not text:
+        return 0.0
+    tr = float(tracking or 0.0)
+    adv = 0.0
+    for ch in str(text):
+        adv += _text_w(ch, size, weight, th) + tr
+    return adv
+
+
 def _wrap(text, size, max_w, weight, th):
     """带缓存的换行（同上）。"""
     if not text:
@@ -1550,7 +1569,10 @@ def _draw_hero(scene, t, dur, tg, script, frame, plan, th):
                    y + i * lh + _entrance_y(th, p), size, "bold",
                    th["ink"], align, p, trk)
 
-    sub = scene.get("lead") or scene.get("sub") or ""
+    # midcap：卡片上的中部标签。缺省回退到 sub（老剧本零改动、画面逐像素不变）。
+    # 有 midcap 时底部字幕仍用 sub —— 这两处以前都取同一个 sub，于是在成片里
+    # 同一句短文案会在中部和底部各出现一次（独立评审把它列为"字幕带被标签占用"）。
+    sub = scene.get("midcap") or scene.get("lead") or scene.get("sub") or ""
     # 副标题与大字重复时不要画第二遍：模板片里 big 与 sub 都是"零素材，全代码生成"，
     # 照抄会让画面出现两行一样的字（实测踩到过）。
     if sub and (str(sub).strip() == str(big).strip()
@@ -1584,6 +1606,32 @@ def _draw_hero(scene, t, dur, tg, script, frame, plan, th):
 
 # ---------------- 2) statement 金句（居中大字，无卡片） ----------------
 
+# statement 大字最多画几个字。为什么要有这个常量：_draw_statement 里原本是字面量
+# big[:24]，于是「门禁知道上限是 24」只能靠门禁自己再抄一遍 24——两边各写一个数，
+# 改了一边就悄悄错位（qatext 的「框内文字被裁」检测正是要拿它判上限）。
+# 渲染结果仍是 24 字：提取常量不改变任何像素。
+STATEMENT_MAX_CHARS = 24
+
+
+def display_cap(scene):
+    """scene 的大字最多显示几个字；返回 None = 本场景不做字数截断。
+
+    纯函数，只给门禁复用：qatext 用它判断「剧本里的字比画面上能出现的长」。
+    为什么不给 qatext 塞一个「上限 = 24」：statement 是唯一硬截断的构图，其余构图
+    （list/stat/quote…）按行折行、不丢字；把这条规则留在唯一知道它的渲染器旁边，
+    门禁就不会在换构图时误报。
+
+    与 _scene_type() 同一套映射：stat 没有 stats 时会回落到 _draw_statement，那条
+    路径同样会截断；这里按「类型声明的上限」给值，不给 stat 兜底——宁可少报，也不在
+    stat 上按 statement 的 24 字误判（误报会逼人去放宽门禁）。
+    """
+    t = str(scene.get("scene_type") or "").strip()
+    if not t:
+        kind = str(scene.get("kind") or "body")
+        t = {"hook": "hero", "outro": "outro", "quote": "quote",
+             "emphasis": "statement", "calm": "statement"}.get(kind, "list")
+    return STATEMENT_MAX_CHARS if t == "statement" else None
+
 def _draw_statement(scene, t, dur, tg, script, frame, plan, th):
     lang = _lang(plan, th)
     s_bg = _push_scale(th, t, dur)
@@ -1595,7 +1643,7 @@ def _draw_statement(scene, t, dur, tg, script, frame, plan, th):
     gap = _gap(th, lang)
     ph = _phase(scene)
 
-    big = str(scene.get("big") or scene.get("text") or "")[:24]
+    big = str(scene.get("big") or scene.get("text") or "")[:STATEMENT_MAX_CHARS]
     size = int(th["scale"]["display"][0] * 1.10)
     max_w = 1400.0 if var != 1 else 1180.0
     lines = _wrap(big, size, max_w, "bold", th)
@@ -1617,20 +1665,46 @@ def _draw_statement(scene, t, dur, tg, script, frame, plan, th):
     # 逐字显现：4 字一组（单字一次 text 太贵；整行一次又没"写出来"的感觉）
     reveal = clamp(t / max(0.35, min(1.6, dur * 0.45)))
     total_chars = sum(len(x) for x in lines)
-    shown = int(total_chars * ease(reveal))
+    shown_f = total_chars * ease(reveal)
+    # 已完全显出的字数（小数字符数）与"正在淡入的那一个"：
+    # 这两件事必须分开算。曾经把 int(shown_f) 当"要画的字数"、又只在 frac>0.02 时画
+    # 尾字，于是 shown_f 正好是整数（显完的那一帧）时尾字**永远不画** —— 实测整句
+    # 静止后仍缺最后一个字（「最后一公」少了「里」）。现在：前 n_full 个字按 1.0 画，
+    # 分界那个字按 frac 淡入，于是"显完"与"进行中"两种状态都完整。
+    n_full = int(shown_f)
+    frac = clamp(shown_f - n_full)
     walked = 0
     for i, ln in enumerate(lines):
-        if walked >= shown:
-            break
-        take = max(0, min(len(ln), shown - walked))
+        start = walked
         walked += len(ln)
-        seg = ln[:take]
-        if not seg:
+        if start > n_full:
+            break
+        # 本行里完全显出的字数（可能整行都显完了）
+        full = min(len(ln), max(0, n_full - start))
+        seg = ln[:full]
+        # 分界落在本行内且还没显满：再多画一个"半透明"的字
+        partial = ""
+        if frac > 0.02 and start + full == n_full and full < len(ln):
+            partial = ln[full]
+        if not seg and not partial:
             continue
-        w = _text_w(seg, size, "bold", th)
-        x0 = (W - w) * 0.5
-        _draw_text(img, th, v, seg, x0, top + i * lh, size, "bold", th["ink"],
-                   "left", 1.0, trk)
+        # 版式锚点按**整行**算（含字距），不按"已显字数"算：按已显字数居中会让整行
+        # 每多一个字就横向重排一次（实测 8 字标题左缘 908→432，每步约 59 px，画面在抖）。
+        # 整行锚定后已显部分与待显字共用同一坐标系，显现期间零重排。
+        line_w = _text_w(ln, size, "bold", th) + trk * max(0, len(ln) - 1)
+        x0 = (W - line_w) * 0.5
+        if seg:
+            _draw_text(img, th, v, seg, x0, top + i * lh, size, "bold", th["ink"],
+                       "left", 1.0, trk)
+        if partial:
+            # 最新显出来的那个字做渐入：整字 pop 等于「这一帧突然多了一个笔画完整的字」，
+            # 8x8 分块上就是一次单帧硬跳（实测符号一致度 0.62，离 G9 的 0.60 阈值只剩
+            # 0.02，字再大一点就会被判成闪烁）。
+            # 起点用 _text_advance（含字距）——与画面上它"显完之后"的位置逐像素一致，
+            # 所以淡入结束并入整行时不会跳。
+            _draw_text(img, th, v, partial,
+                       x0 + _text_advance(seg, size, "bold", th, trk),
+                       top + i * lh, size, "bold", th["ink"], "left", clamp(frac), trk)
 
     # 持续动态：字距呼吸 + 下划线从左生长（保证"3–6 秒内有可见变化"）
     hz = float((lang.get("motion") or {}).get("breathe_hz") or 0.85)
@@ -1643,7 +1717,7 @@ def _draw_statement(scene, t, dur, tg, script, frame, plan, th):
         d.line([v.x(x0), v.y(ul_y), v.x(x0 + ul_w), v.y(ul_y)],
                fill=_rgba(th["accent"], 170), width=_lw(3, lang))
 
-    sub = scene.get("sub") or ""
+    sub = scene.get("midcap") or scene.get("sub") or ""
     if sub and (str(sub).strip() == str(big).strip()
                 or (len(str(sub)) >= 6 and str(sub).strip() in str(big).strip())):
         sub = ""                       # 与大字重复的落款不画（理由同 hero）
@@ -1721,7 +1795,7 @@ def _draw_list(scene, t, dur, tg, script, frame, plan, th):
                    y0 + i * lh, bsize, "bold", th["ink"], align, p1, trk)
     sub_bottom = y0 + len(lines) * lh
 
-    sub = scene.get("sub") or ""
+    sub = scene.get("midcap") or scene.get("sub") or ""
     if sub:
         ssize = int(th["scale"]["body"][0])
         sy = max(sub_bottom + int(bsize * 0.30),
@@ -2140,8 +2214,23 @@ def _draw_process(scene, t, dur, tg, script, frame, plan, th):
                   fill=_rgba(th["accent"], int(200 * pn)))
         lbl = str(st.get("label") or "")
         lsize = int(th["scale"]["body"][0] - 4)
-        lw = _text_w(lbl, lsize, "bold", th)
-        _draw_text(img, th, v, lbl, cx - lw * 0.5, 470.0, lsize, "bold",
+        # 序号与标签画在**同一行**（序号在左，一个小间距后接标签），整组按 cx 居中。
+        # 为什么改成同一行：过去标签写死 y=470、序号画在 ay-66=494，纵向相交 18px，
+        # G13 对任何带 steps 的 process 段报 43% 压盖（实测一段 24 条）——这个构型等于
+        # 不可用，只能降级成 list 丢掉流程轴；挪到轴线左侧又会被那条 2px 轴线穿过字身
+        # （实测出图就是「· 0」被圆点盖住）。同一行排布从构造上没有第二个纵向带，
+        # 轴线与说明文字都不共享它的区间，也不存在"谁盖谁"的取巧。
+        num = _number_text(str(_typo(lang).get("number") or "dim"), i + 1)
+        nw = "reg" if any("\u4e00" <= ch <= "\u9fff" for ch in num) else _NUM_WEIGHT
+        nsize = int(lsize * 0.8)
+        num_w = _text_w(num, nsize, nw, th)
+        gap_n = 14.0
+        total_w = num_w + gap_n + _text_w(lbl, lsize, "bold", th)
+        x_num = cx - total_w * 0.5
+        _lbl_base = float(ay) - 24.0 - lsize * 1.28
+        _draw_text(img, th, v, num, x_num, _lbl_base + (lsize - nsize) * 0.5, nsize,
+                   nw, th["dim"], "left", pn * 0.9)
+        _draw_text(img, th, v, lbl, x_num + num_w + gap_n, _lbl_base, lsize, "bold",
                    th["ink"], "left", pn)
         note = str(st.get("note") or "")
         if note:
@@ -2149,10 +2238,6 @@ def _draw_process(scene, t, dur, tg, script, frame, plan, th):
                 nw = _text_w(ln, int(lsize * 0.82), "reg", th)
                 _draw_text(img, th, v, ln, cx - nw * 0.5, 610.0 + j * int(lsize * 1.05),
                            int(lsize * 0.82), "reg", th["muted"], "left", pn * 0.95)
-        num = _number_text(str(_typo(lang).get("number") or "dim"), i + 1)
-        nw = "reg" if any("\u4e00" <= ch <= "\u9fff" for ch in num) else _NUM_WEIGHT
-        _draw_text(img, th, v, num, cx - 26, ay - 66, int(lsize * 0.8), nw,
-                   th["dim"], "left", pn * 0.9)
 
     # 持续动态：进度光点沿轴匀速（周期 = 段长），永远有运动
     if dur > 0.1:
@@ -2281,17 +2366,30 @@ def _draw_quote(scene, t, dur, tg, script, frame, plan, th):
     top = 300.0
     reveal = clamp(t / max(0.4, min(2.2, dur * 0.55)))
     total = sum(len(x) for x in lines)
-    shown = int(total * ease(reveal))
+    reveal_f = total * ease(reveal)
+    # 与 _draw_statement 同一套"完全显出的字数 + 正在淡入的那一个"：
+    # 整字 pop 在 8x8 分块上就是一次单帧硬跳，是 G9 闪烁判据最容易误抓的形态。
+    n_full = int(reveal_f)
+    frac = clamp(reveal_f - n_full)
     walked = 0
     for i, ln in enumerate(lines):
-        if walked >= shown:
-            break
-        take = max(0, min(len(ln), shown - walked))
+        start = walked
         walked += len(ln)
-        seg = ln[:take]
+        if start > n_full:
+            break
+        full = min(len(ln), max(0, n_full - start))
+        partial = ""
+        if frac > 0.02 and start + full == n_full and full < len(ln):
+            partial = ln[full]
+        seg = ln[:full]
         if seg:
             _draw_text(img, th, v, seg, 340.0, top + i * lh, qsize, "light",
                        th["ink"], "left", 1.0, trk * 0.4)
+        if partial:
+            # 同 _draw_statement：推进量必须含字距（这里字距是 trk*0.4），否则淡入的字压前一个。
+            _draw_text(img, th, v, partial,
+                       340.0 + _text_advance(seg, qsize, "light", th, trk * 0.4),
+                       top + i * lh, qsize, "light", th["ink"], "left", clamp(frac), trk * 0.4)
 
     if by:
         pb = ease(rng(t, 0.9, 1.9))
@@ -2640,8 +2738,11 @@ def _draw_stat_portrait(scene, t, dur, tg, script, frame, plan, th, stats):
         txt = (head + "  " + lbl) if head else lbl
         if not txt:
             continue
-        txt = _fit_size(txt, max_w, nsize, "reg", th, 18)
-        _draw_text(img, th, v, txt, W * 0.5, 1400.0 + j * step, nsize,
+        # _fit_size 返回的是**字号**，不是文本：早先这里写成 `txt = _fit_size(...)`，
+        # 竖屏数字卡的注脚行于是被画成一个整数（"28"），落定时把「1.00 未命中」整行顶掉。
+        # 横屏同位置用的是 tsize，从来没出过这个错。
+        nsize_fit = _fit_size(txt, max_w, nsize, "reg", th, 18)
+        _draw_text(img, th, v, txt, W * 0.5, 1400.0 + j * step, nsize_fit,
                    "reg", th["muted"], "center", pn)
 
     img = _apply_veil(img, th, lang, scene, t, s_bg)
@@ -2822,7 +2923,7 @@ def _draw_outro(scene, t, dur, tg, script, frame, plan, th):
                    size, "bold", th["ink"], "center", 0.02 + 0.98 * pa, trk)
     bottom = top + len(lines) * lh + _entrance_y(th, pa)
 
-    sub = scene.get("sub") or ""
+    sub = scene.get("midcap") or scene.get("sub") or ""
     # 与大字重复的副标题不画（同 hero：模板片 sub 与 big 是同一句）
     if sub and (str(sub).strip() == str(big).strip()
                 or (len(str(sub)) >= 6 and str(sub).strip() in str(big).strip())):

@@ -382,10 +382,15 @@ def _next_steps(mode, brief, work, form=3):
         overlay = ("python <SKILL_DIR>/scripts/compose.py --footage footage.json "
                    "--overlay overlay.json --work %s --out out/film.mp4 --stage all" % work)
         if form == 1:
-            return [footage,
-                    "形态 1（按段拼接）的图文段：" + propose,
-                    "拼之前跑 matchstyle.py 把图文段配色/画幅锚到素材上；再 ffmpeg concat"
-                    "（两段拼接必然有风格断层，先看 references/hybrid-overlay.md §0 的取舍）"]
+            hybrid = ("python <SKILL_DIR>/scripts/hybrid.py --footage footage.json "
+                      "--script film.json --work %s --out out/film.mp4 --stage all" % work)
+            return [propose,
+                    "图文段提案确认后，一条命令串起两段（素材段 + 图文段 + 可选片尾卡）：" + hybrid,
+                    "hybrid.py 会自动统一 pix_fmt / 时基 / 音频再拼接——这三样手拼各错一次就废一次"
+                    "（yuvj420p vs yuv420p 的颜色范围、copy 后 avg_frame_rate 走形、音频码率不一致）；"
+                    "要片尾来源卡就加 --end-card work/endcard.png",
+                    "想让图文段配色贴近素材：先跑 matchstyle.py 再重新 --adopt "
+                    "（两段拼接仍有风格断层，先看 references/hybrid-overlay.md §0）"]
         return [footage,
                 "然后写 overlay.json（素材打底 + 只在必要处叠小面积信息，自绘面积目标 <=15%，机器审计 warn 20% / fail 30%），再跑：" + overlay,
                 "默认走形态 3：素材就是画面，不需要 propose / matchstyle。\n"
@@ -463,11 +468,6 @@ def question_payload(topic=""):
     return rows
 
 
-def _default_answers():
-    return {q["id"]: q["default"] for q in QUESTIONS
-            if q.get("default") and q["kind"] != "text"}
-
-
 def _norm_value(q, raw):
     """把用户答案规整成题目的取值：认选项 value，也认选项 label 的原话。"""
     text = str(raw or "").strip()
@@ -519,6 +519,90 @@ def _apply(data, qid, raw):
     return val
 
 
+def duration_answer_text(text, default_mode="at_least"):
+    """把一句自然语言里的时长要求转成 duration 答案文本（认不出返回空串）。
+
+    单一真源：intake 的 --defaults 推断与 make.py 的 --brief 注入都调这里，
+    避免两处各写一份格式化（改口径时只改一处）。解析器用 propose.parse_duration_spec，
+    与 designkit 的目标时长解析同源；下限语义（不少于/至少）原样保留。
+    """
+    try:
+        import propose as _P                                # noqa: PLC0415
+        secs, mode = _P.parse_duration_spec(text)
+    except Exception:                                       # noqa: BLE001 —— 解析器不可用就不推
+        return ""
+    if not secs:
+        return ""
+    total = int(round(float(secs)))
+    mins, rest = divmod(total, 60)
+    if mins and rest:
+        human = "%d 分 %d 秒" % (mins, rest)
+    elif mins:
+        human = "%d 分钟" % mins
+    else:
+        human = "%d 秒" % rest
+    # 下限语义与用户原话一致（"30 秒的片子"＝不少于 30 秒）：渲染器只保证"不短于"，
+    # 写"目标 N"会让成片偏长时反被判超时。
+    if mode == "at_least" or default_mode == "at_least":
+        return "不少于 " + human
+    return human
+
+
+def _infer_duration(data):
+    """从题材原话里推时长要求，返回 --set duration 能接受的原话；认不出返回空串。
+
+    为什么需要：duration 题的默认值是 at_least_3m（"不少于 3 分钟"）。一句 brief 写着
+    "30 秒科普"时，--defaults 会把时限补成 180 秒，成片实测 21 秒 -> G15（时长下限）直接
+    fail，而用户明明写得清清楚楚。解析器复用 propose.parse_duration_spec（唯一真源），
+    下限语义原样保留；认不出就不猜，仍用档位默认（宁可比对少认，也不要猜错）。
+    """
+    answers = data.get("answers") or {}
+    text = " ".join(str(answers.get(k) or "").strip() for k in ("topic", "note")).strip()
+    return duration_answer_text(text)
+
+
+# 气质档位：designkit 的三个 tone 取值 -> 问诊单的选项 value。
+# designkit 只关心"底色压暗还是提亮"，问诊单要的是人话档位，两者一一对应。
+_TONE_OPTION_OF = {"dark": "deep-focus", "light": "bright-clean", "bright": "bright-lively"}
+
+
+def _infer_tone(data):
+    """从题材原话里推气质档位，返回 tone 选项 value；认不出返回空串。
+
+    为什么需要：tone 题的默认值是 bright-lively（明亮活泼＝浅底）。一句 brief 写着
+    "深蓝配色"时，配色锚点把底色锁在暗侧，而 --defaults 补出来的"明亮活泼"要求浅底——
+    两条约束互斥（designkit 在采样前就点名报错），于是**文档里的主路径**
+    `make.py auto --brief "…深蓝"` 必然失败；报错还建议用户"去掉配色要求"。
+    用户自己写下的要求被工具否掉，且没有一条命令能一次走通（实测 2/2 复现）。
+
+    口径与 _infer_duration 一致：只在用户没显式答 tone 时推，认不出就不猜（仍用档位默认）。
+    优先级：原话里直接写了气质 > 配色锚点自带的明暗。都没有就返回空串。
+    """
+    answers = data.get("answers") or {}
+    text = " ".join(str(answers.get(k) or "").strip() for k in ("topic", "note")).strip()
+    if not text:
+        return ""
+    try:
+        # 延迟导入：--questions / --show 这些只读路径不该为此拉起 designkit（它依赖较重）。
+        import designkit as _DK                             # noqa: PLC0415
+        hits = _DK._constraints_in(text)
+        anchors = _DK._PALETTE_ANCHOR
+    except Exception:                                       # noqa: BLE001 —— 推不出来就用默认
+        return ""
+    # 1) 原话里直接写了气质（"深色专注" / "明亮活泼"）：按命中的词走，那是用户原话。
+    if "tone" in hits:
+        return _TONE_OPTION_OF.get(hits["tone"][0]) or ""
+    # 2) 没写气质但写了配色锚点：跟着锚点的明暗走，不要补一个相反的气质。
+    pal = hits.get("palette")
+    if not pal or pal[0] not in anchors:
+        return ""
+    if bool(anchors[pal[0]][1]):                            # 锚点在暗侧 -> 深色专注
+        return "deep-focus"
+    # 浅色锚点里，暖纸与「明亮温暖」同源（同一条配色约束，不会互斥）；
+    # 其余浅色锚点用「明亮干净」——它只说"明亮"，不额外锁死配色。
+    return "bright-warm" if pal[0] == "warm-paper" else "bright-clean"
+
+
 def _missing(data):
     """必答题里还没答（或答成空）的项。题目上的 required 才是判据，别在别处再抄一份。"""
     answers = data.get("answers") or {}
@@ -561,8 +645,44 @@ def brief_text(data):
     return "，".join(p for p in parts if p)
 
 
+def platform_route(data):
+    """从已答内容里推断投放平台（platforms.py 的关键词表），**不新增第 9 题**。
+
+    为什么挂在路由而不是问诊单：问诊 8 题是硬约束（多一题就多一轮往返），而平台
+    通常已经从题材/补充要求里说出来了（"发抖音的""做条小红书的"）。猜不到就返回 None，
+    并在 --finalize 的输出里明说"没识别平台：按通用规格出片"，绝不静默套一个默认平台
+    （套错了等于用 B 站规格做抖音片，成片上下字幕被盖住还没人知道）。
+    """
+    answers = (data or {}).get("answers") or {}
+    text = " ".join(str(answers.get(k) or "") for k in ("topic", "note"))
+    try:
+        import platforms as P
+        return P.detect_platform(text)
+    except Exception:                                   # noqa: BLE001
+        return None
+
+
+def platform_brief(data):
+    """把平台规格翻成一句人话（含安全区与时长上限），给 --finalize 打印与交付前对照。"""
+    pid = (data or {}).get("platform") or platform_route(data)
+    if not pid:
+        return "投放平台：未识别（按通用规格出片；要按平台规格出片，在 note 里写「发抖音」这类字样）"
+    try:
+        import platforms as P
+        s = P.spec_for(pid)
+        sa = s["safe_area"]
+        return ("投放平台：%s（%dx%d / %s / 上限 %ss）安全区 上%.0f%% 下%.0f%% 左%.0f%% 右%.0f%% — %s"
+                % (s["name"], s["size"][0], s["size"][1], s["aspect"],
+                   s["max_duration_s"] or "无", sa["top_pct"], sa["bottom_pct"],
+                   sa["left_pct"], sa["right_pct"], s["note"]))
+    except Exception as e:                              # noqa: BLE001
+        return "投放平台：%s（规格读不出来：%s）" % (pid, e)
+
+
 def save(work, data):
     data["schema"] = SCHEMA
+    # 平台是**推断字段**（不是第 9 题）：写进 intake.json 供 downstream 读，猜不到就是 None。
+    data["platform"] = platform_route(data)
     _atomic_write(intake_path(work), json.dumps(data, ensure_ascii=False, indent=1))
     return intake_path(work)
 
@@ -704,13 +824,36 @@ def main(argv=None):
                   file=sys.stderr if a.json else sys.stdout)
         if a.defaults:
             got = 0
+            # 时长优先按题材原话推：用户写"30 秒科普片"时，把 duration 补成"不少于 3 分钟"
+            # 等于当场否掉他的原话，成片 21s 对下限 180s，G15 必挂（实测差 159s）。
+            # 只在用户没显式给 duration 时推；认不出仍走档位默认。
+            duration_note = ""
+            if not str((data.get("answers") or {}).get("duration") or "").strip():
+                inferred = _infer_duration(data)
+                if inferred:
+                    _apply(data, "duration", inferred)
+                    got += 1
+                    duration_note = "；时长按题材原话推成「%s」" % inferred
+            # 气质同理，而且更要紧：tone 的默认值是"明亮活泼"（浅底），brief 里一句
+            # "深蓝/近黑/森林"就把底色锁到暗侧，补出来的默认项与用户原话互斥，
+            # propose 会在采样前报"约束互斥"——主路径直接死在这里。先按原话推，推不出才用默认。
+            tone_note = ""
+            if not str((data.get("answers") or {}).get("tone") or "").strip():
+                inferred_tone = _infer_tone(data)
+                if inferred_tone:
+                    _apply(data, "tone", inferred_tone)
+                    got += 1
+                    _tone_label = next((o["label"] for o in _BY_ID["tone"]["options"]
+                                        if o["value"] == inferred_tone), inferred_tone)
+                    tone_note = "；气质按题材原话推成%s" % _tone_label
             for q in QUESTIONS:
                 if q["kind"] == "text" or not q.get("default"):
                     continue
                 if not str((data.get("answers") or {}).get(q["id"]) or "").strip():
                     _apply(data, q["id"], q["default"])
                     got += 1
-            print("[intake] 用推荐项补齐了 %d 项（--defaults）" % got,
+            print("[intake] 用推荐项补齐了 %d 项（--defaults）%s%s"
+                  % (got, duration_note, tone_note),
                   file=sys.stderr if a.json else sys.stdout)
         miss = _missing(data)
         data["missing"] = miss

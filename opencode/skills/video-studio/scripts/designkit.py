@@ -89,6 +89,7 @@ import math
 import os
 import re
 import sys
+import warnings
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
@@ -255,6 +256,12 @@ _BAD_HUE = 5.0
 # 情绪 -> BPM / 层门限。注意这里**没有"情绪 -> 曲风"的映射**：
 # 把情绪映射到一套配乐风格表，等于把"配乐模板"伪装成参数。
 # 配乐由 musicgen 现场编排，情绪只决定 BPM 与织体门限，不指向任何现成风格。
+_MOOD_ENERGY = {
+    "calm": "calm", "reflective": "calm",
+    "hopeful": "steady", "steady": "steady",
+    "driving": "driving", "tense": "driving", "uplifting": "driving",
+}
+
 _MOOD_BPM = {
     "calm": 78, "reflective": 86, "hopeful": 92, "steady": 104,
     "driving": 124, "tense": 98, "uplifting": 118,
@@ -333,12 +340,49 @@ _TEXTURE_BY_MOTIF = {
 _DENSITIES = (0.55, 0.70, 0.85, 1.00)
 # 默认不推镜（push=0）：慢速亚像素位移在 1x 光栅上必然表现为 1px 台阶，
 # 实测 push=0.14 的 4 秒段每秒跳 12 次（见 scenes._view）。要推镜请手改 design。
+# 动效预设：把「气质 + 情绪」翻译成一组**互相配套**的动效参数。
+#
+# 为什么需要这张表：ease / enter / push / breathe 四个值原来各自独立哈希采样，
+# 于是会出现「outBack 弹跳 + 0.3Hz 极慢呼吸 + 无推镜」这种自相矛盾的组合——
+# 单看每个参数都在合法范围内，合起来却不像同一个片子的动作语言。
+# 这张表把它们绑成六套"动作口音"，按 (energy, tone) 选一套，再在套内做小抖动。
+#
+# energy: calm < steady < driving（由 brief 的节奏词/时长/情绪推）
+# tone  : light（纸感克制）/ bright（活泼有精神）/ dark（发布会技术向）
+MOTION_PRESETS = {
+    ("calm", "light"):    dict(ease="out3",   enter=(0.30, 0.70), push=0.0, breathe_hz=0.30),
+    ("calm", "bright"):   dict(ease="inOut3", enter=(0.35, 0.80), push=0.0, breathe_hz=0.40),
+    ("calm", "dark"):     dict(ease="out5",   enter=(0.30, 0.75), push=0.0, breathe_hz=0.30),
+    ("steady", "light"):  dict(ease="out3",   enter=(0.40, 0.85), push=0.0, breathe_hz=0.50),
+    ("steady", "bright"): dict(ease="outBack", enter=(0.45, 0.95), push=0.0, breathe_hz=0.60),
+    ("steady", "dark"):   dict(ease="out5",   enter=(0.35, 0.85), push=0.0, breathe_hz=0.50),
+    ("driving", "light"): dict(ease="out3",   enter=(0.25, 0.65), push=0.0, breathe_hz=0.90),
+    ("driving", "bright"): dict(ease="outBack", enter=(0.20, 0.60), push=0.0, breathe_hz=1.05),
+    ("driving", "dark"):  dict(ease="out5",   enter=(0.25, 0.70), push=0.0, breathe_hz=0.90),
+}
+_ENERGY_KEYS = ("calm", "steady", "driving")
+
+
+def motion_for(energy, tone, jitter=0.0):
+    """(energy, tone) -> 动效参数四元组。jitter 只在**套内**做微调，不越出这套口音。
+
+    为什么不直接随机：同一个片子里每段动作口径要一致；跨片子才该有差别。
+    抖动只动 breathe_hz（±15%）与 enter 的终点（±0.05），幅度小到不改变观感。
+    """
+    key = (energy if energy in _ENERGY_KEYS else "steady",
+           tone if tone in _TONES else _TONE_BRIGHT)
+    base = dict(MOTION_PRESETS.get(key) or MOTION_PRESETS[("steady", _TONE_BRIGHT)])
+    if jitter:
+        base["breathe_hz"] = round(float(base["breathe_hz"]) * (1.0 + jitter), 3)
+        e0, e1 = base["enter"]
+        base["enter"] = (round(e0, 3), round(min(1.0, max(e0 + 0.05, e1 + jitter)), 3))
+    return base
+
+# 推镜只有一个合法值 0：默认设计不做全程推镜（要做就在 design.json 里显式写 push）。
+# breathe_hz / enter 的取值池已并入 MOTION_PRESETS（按 (energy, tone) 成套给，见 motion_for）。
 _PUSHES = (0.0,)
 # 默认母题池：只有素净（不画装饰细线）。其余母题必须由 brief 点名或手改 design 才会出现。
 _DEFAULT_MOTIFS = ("plain",)
-_BREATHES = (0.30, 0.40, 0.50, 0.60, 0.75, 0.90, 1.05)
-_ENTERS = ((0.35, 0.75), (0.40, 0.90), (0.45, 0.85), (0.50, 1.00),
-           (0.55, 1.00), (0.60, 1.10), (0.70, 1.20))
 _XS = (-150, -90, -60, -30, 0, 30, 60, 90, 150)
 _YS = (-90, -60, -30, 0, 30, 60, 90)
 _INSETS = (0, 20, 40, 60)
@@ -392,6 +436,38 @@ _SUBTITLE_DEFAULTS = {
 _SUBTITLE_KEYS = tuple(_SUBTITLE_DEFAULTS.keys())
 _SUBTITLE_ALIGNS = ("center", "left")
 _FONT_FAMILIES_FOR_SUB = ("sans", "serif", "kai", "round")
+
+
+DARK_BG_LUMA = 0.18          # 深底判据：调色板 bg 的相对亮度（WCAG）低于它就是深色片
+
+
+def _pick_transition(transes, palette, pick):
+    """在候选里选转场；深色片把 wipe 剔掉（老工程不受影响，只约束新采样）。
+
+    为什么是采样阶段剔、不是校验阶段拦：wipe 是"一条硬边横扫过画面"，在浅底上
+    只是擦入，在深底上等于一连串高对比硬切——成片上被帧级门禁当成单帧闪烁，
+    而校验器此时只能报"设计不合规"，用户看到的是"设计被拒却不知道为什么"。
+    约束新产出比惩罚存量合理：已有 design.json 里的 wipe 仍然渲染，validate_design
+    只给 warning。
+
+    pick 由调用方传哈希下标（不是本函数自己哈希）：保持"每次采样结果可复现"。
+    """
+    cands = tuple(transes)
+    if cands and _bg_is_dark(palette):
+        kept = tuple(x for x in cands if str(x) != "wipe")
+        # brief 明说要 wipe、候选只剩它时不能返回空：宁可沿用显式约束，
+        # 由渲染侧照画（深底 wipe 的画面问题另有帧级门禁兜底）。
+        if kept:
+            cands = kept
+    return cands[pick % len(cands)]
+
+
+def _bg_is_dark(palette):
+    """底色相对亮度是否算深色片；取不到颜色时按"非深色"（保守：不额外剔除）。"""
+    try:
+        return ST.luminance(ST._color_of(palette["bg"], "visual.palette.bg")) < DARK_BG_LUMA
+    except Exception:                                         # noqa: BLE001
+        return False
 
 
 def subtitle_of(design):
@@ -1038,6 +1114,14 @@ def validate_design(design):
             _enum_of(tr["kind"], TRANSITIONS, "visual.transition.kind", bad)
         if "dur" in tr:
             _num(tr["dur"], "visual.transition.dur", bad, 0.0, 0.60)
+        # 深底 + wipe = 一条硬边横扫暗场，观感接近硬切，帧级门禁还会把它当单帧闪烁。
+        # 但这里**只 warn 不 error**：老工程已经用这个组合出了片，校验器一旦 fail-closed
+        # 就把它们全部作废（升级即"打不开旧工程"）。新采样由 _pick_transition 提前剔掉，
+        # 存量设计交给用户自己决定要不要改。
+        if str(tr.get("kind")) == "wipe" and _bg_is_dark(pal if isinstance(pal, dict) else {}):
+            warnings.warn("visual.transition.kind=wipe 配深色底（%r）：擦入边在暗场上像硬跳，"
+                          "成片帧级门禁可能报单帧闪烁；建议改用 dip/wash 或调亮 palette.bg"
+                          % (design.get("id"),), stacklevel=2)
 
     mo2 = vis.get("motion")
     if not isinstance(mo2, dict):
@@ -1395,6 +1479,14 @@ def _music_key(design):
     return "%s/%s/%s" % (mu.get("scale"), bucket, mu.get("mood"))
 
 
+# 判「伪多方案」的维度表：**每一轴必须是独立信息**，否则一处改动会被重复计数。
+#
+# 这里曾经在 music 复合轴（调式 + BPM 档 + 情绪，见 _music_key）之外又单列了 mood 与
+# scale 两轴，而这两项本来就包含在复合轴里。后果：手改 audio.music.mood 一处，
+# design_distance 同时命中 music 与 mood、n=2——"两两至少差 2 维"的判据被**一个字段**
+# 骗过，sample_designs 的伪多方案自检与 propose 的片间去重一起失效。
+# 去重原则：复合轴与单列轴二选一，保留复合轴（它同时覆盖调式 / BPM 档 / 情绪三件事），
+# 删掉重复的单列轴。去重后 8 轴互相独立：n=1 才真等于"只改了一处"，n>=2 才有意义。
 _AXES = (
     ("palette", _palette_key),
     ("motif", lambda d: _dig(d, ("visual", "motif", "kind"))),
@@ -1403,10 +1495,13 @@ _AXES = (
     ("number", lambda d: _dig(d, ("visual", "typography", "number"))),
     ("music", _music_key),
     ("voice", _voice_key),
-    ("mood", lambda d: _dig(d, ("audio", "music", "mood"))),
     ("layout", lambda d: _dig(d, ("visual", "layout"))),
-    ("scale", lambda d: _dig(d, ("audio", "music", "scale"))),
 )
+
+# 「两两至少差几维」的门槛：按**独立维度**数（去重之后 axis 与维度一一对应）。
+# 2 = 至少两处独立改动。sample_designs 的互质步长轮转（母题/转场/编号 3*index、
+# 声线/版式 +index、配乐随 scale/mood 换）在去重后仍覆盖多个独立轴，所以门槛保持 2。
+MIN_AXES_GAP = 2
 
 
 def design_distance(a, b):
@@ -2102,9 +2197,10 @@ def _make_design(brief, index, seed, attempt, domain=None, unmatched=(), used_hu
     family = (hue, sat, val, dark)
     motifs = tuple(dom.get("motif") or _DEFAULT_MOTIFS)
     motif = motifs[(h("motif") + 3 * index) % len(motifs)]
+    # 转场**候选**在这里定、**选哪条**要等调色板求解之后：深底上 wipe 擦入边是硬跳，
+    # 采样阶段就该把它从候选里剔掉（见 palette 求完之后的过滤），而不是等校验器拦。
     transes = tuple(dom.get("transition") or TRANSITIONS)
-    trans = transes[(h("transition") + 5 * index) % len(transes)]
-    ease = EASES[(h("ease") + index) % len(EASES)]
+    trans = None                    # 调色板求出来之后才选（需要底色亮度）
     number = NUMBERS[(h("number") + 3 * index) % len(NUMBERS)]
     moods = tuple(dom.get("mood") or MOODS)
     mood = moods[(h("mood") + 3 * index) % len(moods)]
@@ -2159,11 +2255,19 @@ def _make_design(brief, index, seed, attempt, domain=None, unmatched=(), used_hu
     # 标签必须用实际色相，否则卡片上印的 h 与画面颜色对不上。
     _pg = _solve_palette_retry(family, hue_shift, target_shift)
     palette, hue = _pg["palette"], _pg["family"][0]
+    trans = _pick_transition(transes, palette, h("transition") + 5 * index)
 
     density = _DENSITIES[(h("density") + index) % len(_DENSITIES)]
-    push = _PUSHES[(h("push") + index) % len(_PUSHES)]
-    breathe = _BREATHES[(h("breathe") + index) % len(_BREATHES)]
-    enter = list(_ENTERS[(h("enter") + index) % len(_ENTERS)])
+    # 动效不再四个参数各自随机：按 (energy, tone) 取一套配套口音，再在套内微抖。
+    # energy 由 mood 推（driving/tense/uplifting = 驱动型，calm/reflective = 静），
+    # 与配乐 BPM、pacing 用的是同一个 mood，所以声音与动作同向变。
+    _energy = _MOOD_ENERGY.get(mood, "steady")
+    _jitter = ((h("mjit") % 21) - 10) / 100.0
+    _mo = motion_for(_energy, tone, _jitter)
+    ease = _mo["ease"]
+    enter = list(_mo["enter"])
+    push = _mo["push"]
+    breathe = _mo["breathe_hz"]
     x = _XS[(h("bx") + index) % len(_XS)]
     y = _YS[(h("by") + index) % len(_YS)]
     inset = _INSETS[(h("inset") + index) % len(_INSETS)]
@@ -2322,9 +2426,10 @@ def sample_designs(brief, n=3, seed=None):
                 why_not.append("违反 brief 约束：%s" % violated[0])
                 continue
             too_close = [o["id"] for o in out
-                         if design_distance(cand, o)["n"] < 2]
+                         if design_distance(cand, o)["n"] < MIN_AXES_GAP]
             if too_close:
-                why_not.append("与前序候选不足 2 维差异：%s" % " / ".join(too_close))
+                why_not.append("与前序候选不足 %d 维差异：%s"
+                               % (MIN_AXES_GAP, " / ".join(too_close)))
                 continue
             # 同批候选的**版式**不许撞车（n<=3 时）。
             #
@@ -2376,7 +2481,10 @@ def sample_designs(brief, n=3, seed=None):
                 #   · 色相差 < 6°：无论别的维度多不同，并排看都是同一片底色 -> 必须换；
                 #   · 色相差 < 12°：只有在**结构差异够强**（≥3 个维度不同）时才接受，
                 #     这正是"第一眼是不同方案"的判据（底色接近但版式/母题/转场/字体全变）。
-                if clash is not None and (min_gap < 6.0 or design_distance(cand, _by_id(out, clash[0]))["n"] < 3):
+                # 结构够强 = 比"两两"底线多一维（按独立维度数：3 = 三处独立改动）。
+                # 以前这里写死 3，但 axis 里有重复计数（mood/scale 已含在 music 里），
+                # "三处"可能其实只改了一处配乐参数；去重后这个门槛才真的要求三处独立差异。
+                if clash is not None and (min_gap < 6.0 or design_distance(cand, _by_id(out, clash[0]))["n"] < MIN_AXES_GAP + 1):
                     why_not.append("底色色相与前序候选 %s 只差 %.1f°（色相差太小，并排看是同一片）"
                                    % (clash[0], clash[1]))
                     continue

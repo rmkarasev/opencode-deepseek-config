@@ -22,10 +22,11 @@
     "lsp": true,
     "formatter": true,
     // Nesting cap = the deepest chain the agent graph actually uses:
-    // orchestrator → light-orchestrator → oracle (2 spawn levels). Every other
-    // subagent is denied `task`, so a third level is dead headroom that only
-    // enables accidental token amplification. `experimental.subagent_depth` is
-    // the v2 key; the v1 top-level spelling is dropped and not written.
+    // orchestrator → light-orchestrator → oracle (2 spawn levels). The other
+    // file-based subagents carry a `subagent:* deny` rule, so a third level is
+    // dead headroom that only enables accidental token amplification.
+    // `experimental.subagent_depth` is the v2 key; the v1 top-level spelling
+    // is dropped and not written.
     "experimental": {
         "subagent_depth": 2
     },
@@ -52,14 +53,23 @@
         { "action": "read", "resource": "*.envrc", "effect": "deny" },
         { "action": "read", "resource": "*.env.example", "effect": "allow" },
         // Private keys and credential files are never needed by an agent; deny
-        // them explicitly instead of relying on the `.env` patterns.
+        // them explicitly instead of relying on the `.env` patterns. `*`
+        // spans `/` here, so the starred names also cover nested copies;
+        // `id_*` / `.ssh/id_*` catch OpenSSH defaults (ed25519, ecdsa), not
+        // just id_rsa.
         { "action": "read", "resource": "*.pem", "effect": "deny" },
         { "action": "read", "resource": "*.key", "effect": "deny" },
         { "action": "read", "resource": "*.p12", "effect": "deny" },
         { "action": "read", "resource": "*.pfx", "effect": "deny" },
-        { "action": "read", "resource": "id_rsa*", "effect": "deny" },
-        { "action": "read", "resource": ".npmrc", "effect": "deny" },
-        { "action": "read", "resource": ".pypirc", "effect": "deny" },
+        { "action": "read", "resource": "id_*", "effect": "deny" },
+        { "action": "read", "resource": ".ssh/id_*", "effect": "deny" },
+        { "action": "read", "resource": "*.npmrc", "effect": "deny" },
+        { "action": "read", "resource": "*.pypirc", "effect": "deny" },
+        { "action": "read", "resource": "*.git-credentials", "effect": "deny" },
+        { "action": "read", "resource": "*.netrc", "effect": "deny" },
+        // These `read` rules govern the read tool. The allowed shell commands
+        // below are a separate action and are not a filesystem sandbox: an
+        // allowed `rg` can still read a file this list denies.
         // `edit` rules here only forbid writing secret files and env
         // templates (`*.env.*` also covers `.env.example`). Do NOT add a
         // global `edit *` allow (or any allow that relaxes a secret path):
@@ -80,9 +90,12 @@
         { "action": "edit", "resource": "*.key", "effect": "deny" },
         { "action": "edit", "resource": "*.p12", "effect": "deny" },
         { "action": "edit", "resource": "*.pfx", "effect": "deny" },
-        { "action": "edit", "resource": "id_rsa*", "effect": "deny" },
-        { "action": "edit", "resource": ".npmrc", "effect": "deny" },
-        { "action": "edit", "resource": ".pypirc", "effect": "deny" },
+        { "action": "edit", "resource": "id_*", "effect": "deny" },
+        { "action": "edit", "resource": ".ssh/id_*", "effect": "deny" },
+        { "action": "edit", "resource": "*.npmrc", "effect": "deny" },
+        { "action": "edit", "resource": "*.pypirc", "effect": "deny" },
+        { "action": "edit", "resource": "*.git-credentials", "effect": "deny" },
+        { "action": "edit", "resource": "*.netrc", "effect": "deny" },
         // `shell` resources are the full command text (shell/parse.ts), matched
         // as wildcard patterns — the trailing `*` in a rule is what makes it a
         // prefix grant (`git status*` covers `git status --short`). Matching is
@@ -101,10 +114,18 @@
         { "action": "shell", "resource": "git add -A*", "effect": "ask" },
         { "action": "shell", "resource": "git add --all*", "effect": "ask" },
         { "action": "shell", "resource": "git add .", "effect": "ask" },
+        // Same bulk form spelled with a path (`./`) or an explicit pathspec
+        // (`-- .`); both fall through `git add *` otherwise.
+        { "action": "shell", "resource": "git add ./", "effect": "ask" },
+        { "action": "shell", "resource": "git add -- .", "effect": "ask" },
+        { "action": "shell", "resource": "git add --update*", "effect": "ask" },
         { "action": "shell", "resource": "git add -u*", "effect": "ask" },
         { "action": "shell", "resource": "git commit*", "effect": "allow" },
         { "action": "shell", "resource": "git commit --amend*", "effect": "ask" },
+        // `-n` is the short `--no-verify`; `-an` is the common combined form.
         { "action": "shell", "resource": "git commit --no-verify*", "effect": "ask" },
+        { "action": "shell", "resource": "git commit -n*", "effect": "ask" },
+        { "action": "shell", "resource": "git commit -an*", "effect": "ask" },
         { "action": "shell", "resource": "node scripts/*", "effect": "allow" },
         { "action": "shell", "resource": "npm run *", "effect": "allow" },
         { "action": "shell", "resource": "npm test*", "effect": "allow" },
@@ -132,10 +153,25 @@
     // two tags. That file is the whole opencode integration; v7.0.2 changed it
     // materially (BOOTSTRAP_MARKER, a startsWith guard matching the bootstrap
     // first line, V2 hooks widened from context to context/compaction/generate,
-    // bare skill ids in the bootstrap text) — confirm those changes are wanted
-    // before bumping.
+    // bare skill ids in the bootstrap text). 2026-12-18 bump v7.0.2 -> v7.1.0:
+    // 405->406 lines, 19280->19575 bytes, only the injected tool-mapping text
+    // constant changed (V1/V2 mapping, todowrite only under `experimental.todo`,
+    // V2 subagent drops the background arg); hook set, BOOTSTRAP_MARKER,
+    // injection points and sub-session/cache logic are unchanged; the first
+    // request after the bump pays one prompt-cache miss. v2.5.0 tightens
+    // `plugin.use` to exact sources for Git/URL plugins; this repo sets no
+    // plugin.use rules, so the pinned Git spec still loads. `plugin list` merges
+    // the server-activated plugin inventory with config items that carry a `tui`
+    // entry; superpowers has no `exports`/`./tui`, so it shows up via the server
+    // inventory once activation completes: `superpowers 522986d
+    // superpowers@...#v7.1.0`. An empty result right after reload is async
+    // activation, not a missing plugin (docs/UPGRADE.md trap #31); verify with
+    // the debug config `plugins` field, the cached package.json version and the
+    // opencode.log `loading plugin ... role=server` line. If a plugin.use rule
+    // is ever added, allow this exact spec — wildcards no longer match Git/URL
+    // sources.
     "plugins": [
-        "superpowers@git+https://github.com/obra/superpowers.git#v7.0.2"
+        "superpowers@git+https://github.com/obra/superpowers.git#v7.1.0"
     ],
     // No `instructions` entry: AGENTS.md is already loaded by discovery — the
     // global config dir plus the project-root walk (core/instruction-discovery.ts,
@@ -150,7 +186,7 @@
     //   #max        thinking ON, effort `max`       — escalation-only,
     //                                                 read-only agents.
     // Upstream default is thinking ON at effort `high` (DeepSeek thinking-mode
-    // guide, re-checked 2026-11-18). So only the no-suffix tier actually saves
+    // guide, re-checked 2026-12-18). So only the no-suffix tier actually saves
     // reasoning tokens — it must send `disabled` explicitly; `#high` merely
     // restates the default, `#low` sits one rung below it, and `#max` is the
     // top rung reserved for escalation.
@@ -236,7 +272,7 @@
                         }
                     ],
                     // `cost` is USD per 1M tokens — official off-peak rates,
-                    // re-verified against the pricing page 2026-11-18. Peak
+                    // re-verified against the pricing page 2026-12-18. Peak
                     // hours (UTC 01-04 & 06-10 Mon-Fri, excluding Chinese
                     // public holidays = Beijing 09-12 & 14-18) charge double,
                     // so this table under-reports peak-time spend by ~2x; it
@@ -248,17 +284,33 @@
                         { "input": 0.15, "output": 0.60, "cache": { "read": 0.003, "write": 0.15 } }
                     ],
                     // `limit.input` is the ONE knob that decides when built-in
-                    // compaction fires. Overflow computes:
-                    //     usable = limit.input - compaction.buffer
-                    // Without `input`, usable falls back to
-                    // `context - maxOutputTokens` = 968,000, i.e. a session
-                    // could grow to ~968K tokens before anything is
-                    // compressed. Declaring `input` turns the cap into an
-                    // explicit working budget: 131072 - 16000 = 115,072 tokens
-                    // (see the compaction block below).
+                    // compaction fires. opencode 2.6.3 computes the window as
+                    //     inputWindow = limit.input && limit.context
+                    //         ? min(limit.input, limit.context)
+                    //         : limit.input || limit.context
+                    // (session/compaction.ts) — never `context - output`.
+                    // Without `input` the window is `limit.context`, and
+                    // `compaction.buffer` (unset, or its token count not
+                    // below the window) falls back to
+                    // `window - max(floor(window * 0.15), 16,000)` = 850,000
+                    // on the 1M window.
+                    // Declaring `input = context - output = 616,000` is a
+                    // deliberate working window taken from the deepseek-harness
+                    // v0.3.0-rc.4 compaction formula (see the compaction block
+                    // below), not a loader requirement: opencode only needs
+                    // `input <= limit.context` (anything above is silently
+                    // clamped to `context`) and does not require
+                    // `input + output <= context`.
+                    // W = 1,000,000 context and O = 384,000 max output come
+                    // from the DeepSeek API docs. The harness's own default
+                    // request output cap and opencode 2.6.3's OUTPUT_TOKEN_MAX
+                    // are both 256,000 (session/model-request.ts), so the part
+                    // of `limit.output` above 256,000 does not take effect;
+                    // the compaction trigger is set by `limit.input` and is
+                    // unaffected by that clamp.
                     "limit": {
                         "context": 1000000,
-                        "input": 131072,
+                        "input": 616000,
                         "output": 384000
                     }
                 }
@@ -277,13 +329,15 @@
         }
     },
     // Built-in agents (no .md file). `model` here binds only three surfaces
-    // (verified against v2.0.27 + live runs; source re-checked on v2.2.6
-    // 2026-11-09): subagent/child sessions — incl.
-    // `general` (the superpowers Task dispatch target) and `/` commands bound
-    // to subagent-mode agents — the title/summary/compaction one-shots, and
-    // the desktop composer's per-agent default for new sessions (build/plan
-    // -> flash). The main `opencode run` session ignores it: `-m` > stored
-    // session model > root `model` (flash), so pick a tier there with
+    // (re-checked against the v2.6.3 source on 2026-12-18): subagent/child
+    // sessions — incl. `general` (the superpowers subagent dispatch target)
+    // and `/` commands bound to subagent-mode agents — the
+    // title/summary/compaction one-shots, and the desktop composer's per-agent
+    // default for new sessions (build/plan -> flash). The main `opencode run`
+    // session does not use these inline overrides: it resolves `-m` > stored
+    // session model > the selected agent's own `model` (default `orchestrator`
+    // = flash) > the session's last-run model (v2.4.5+) > root `model`
+    // fallback, so pick a tier with
     // `-m deepseek/deepseek-flash#high`. Thinking is controlled at the
     // provider layer (default off, variants on), so no per-agent temperature
     // or variant here. Heavy work escalates to deep-worker (flash#high).
@@ -309,8 +363,8 @@
         // skill roster too: their regular flow needs no skill, and the roster
         // costs per-turn tokens. `plan` keeps its built-in edit sandbox (edit
         // denied except the plan directory), so never add an edit rule for
-        // `plan`. `general` is superpowers' Task dispatch target and must see
-        // the skill roster, so it deliberately carries no `skill:* deny`.
+        // `plan`. `general` is superpowers' subagent dispatch target and must
+        // see the skill roster, so it deliberately carries no `skill:* deny`.
         "build": {
             "model": "deepseek/deepseek-flash",
             "permissions": [{ "action": "skill", "resource": "*", "effect": "deny" }]
@@ -355,12 +409,27 @@
     // of the session and keeps a verbatim tail.
     //
     // When it fires: session tokens >= limit.input - buffer.
-    //     flash: 131072 - 16000 = 115,072
-    // That window sits far below the 1M hard limit on purpose: every request
-    // re-sends the whole context, so a 968K session (the un-capped default)
-    // costs ~8x more per request than a compacted one on cache misses and
-    // ~8x more on cache reads too. Compacting early is the cheapest lever
-    // available in a pure-config setup.
+    //     flash: 616,000 - 65,536 = 550,464 (55.05% of the 1M window)
+    // Formula from the deepseek-harness v0.3.0-rc.4 compaction-basic README:
+    //     threshold = min(floor(W * 0.8), W - O - 65,536)
+    //     retain    = floor((W - O) * 0.16)
+    // with W = limit.context = 1,000,000 and O = limit.output = 384,000 taken
+    // from the DeepSeek API docs:
+    //     threshold = min(800,000, 550,464) = 550,464
+    //     retain    = floor(616,000 * 0.16) = 98,560
+    // The headroom branch binds, so limit.input = W - O = 616,000,
+    // buffer = 65,536, keep.tokens = 98,560.
+    // Both the harness default request output cap and opencode 2.6.3's clamp
+    // are 256,000; substituting O = 256,000 gives 678,464 / 119,040. This repo
+    // deliberately uses the API's 384K output limit instead, so the trigger is
+    // 550,464 and the tail is 98,560.
+    // This is a deliberate trade, not a cost minimum: every request re-sends
+    // the whole context, so sessions between the previous 115,000-token
+    // trigger and the new 550,464 trigger pay more prompt tokens per request.
+    // In exchange, context survives ~4.8x longer between compactions,
+    // compactions happen far less often, and the values follow the DeepSeek
+    // harness compaction formula at the API's documented limits rather than an
+    // arbitrary cap.
     //
     // `keep.tokens` is the verbatim tail kept across a compaction; everything
     // older is replaced by the summary the compaction agent writes. `buffer`
@@ -370,16 +439,21 @@
     // `background` (v2.3.1+, default true) pre-writes the summary while the
     // session nears the threshold. This repo sets it false: a summary that is
     // never used still bills tokens, and the only downside of false is a pause
-    // at the 115K boundary. Flip to true when interactive latency matters more.
+    // at the 550K boundary. Flip to true when interactive latency matters more.
     "compaction": {
         "auto": true,
         "background": false,
-        "keep": { "tokens": 12000 },
-        "buffer": 16000
+        "keep": { "tokens": 98560 },
+        "buffer": 65536
     },
-    // Bound image token cost for the multimodal flash model. DeepSeek downscales
-    // images to ~800x800 internally, so oversized uploads only waste base64
-    // bytes. Resize anything above 1600px / 2MB before it reaches the API.
+    // Bound image token cost for the multimodal flash model. DeepSeek's vision
+    // pipeline rescales every image before it enters the model: anything under
+    // ~544x544 total pixels is upscaled, larger images are downscaled to a
+    // total pixel count equivalent to ~1300x1300, and each image is capped at
+    // 1024 tokens. Oversized uploads therefore only waste base64 bytes. The
+    // API hard limits are 8192px per edge (4096px when a request carries 15+
+    // images), 32 MiB inline per image, 48 MiB request body, 600 images per
+    // request.
     "media": {
         "image": {
             "auto_resize": true,

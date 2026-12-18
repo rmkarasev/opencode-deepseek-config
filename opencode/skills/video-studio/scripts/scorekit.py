@@ -151,14 +151,9 @@ def _require(cond, msg: str) -> None:
 
 
 def _setup_stdio() -> None:
-    """被管道/文件重定向时把 stdout/stderr 切到 UTF-8，避免中文输出按 ANSI 代码页乱码；
-    真实控制台（isatty）保持系统编码，交互运行时中文照样正常。"""
-    for stream in (sys.stdout, sys.stderr):
-        try:
-            if stream is not None and not stream.isatty():
-                stream.reconfigure(encoding="utf-8")
-        except Exception:
-            pass
+    """输出被重定向时切 UTF-8（唯一实现在 stdio_setup；本文件以前漏了 errors="replace"）。"""
+    from stdio_setup import setup_stdio
+    setup_stdio()
 
 
 def _ns(dur: float, sr: int = SR) -> int:
@@ -399,7 +394,6 @@ class _Bank:
         self._cache: dict = {}
         self._pad_cores: dict = {}
         self._pad_envs: dict = {}
-        self._str_cores: dict = {}
         self._pad_n = max(16, _ns(self.bar_s * 1.02 + 1.3, self.sr))
         self._pad_dur = self.bar_s * 1.02
         # 鼓组：预渲染几套变体，交替使用，避免机械重复
@@ -1551,6 +1545,7 @@ def render(duration, bpm: float = 120.0, key: str = "Dm", anchors=None, sections
     其它风格 id 一律抛 ValueError 并指向 musicgen.py —— 本仓库不提供配乐模板。
     mood / fingerprint / music_plan / pace 是为了签名兼容而保留的**废参数**：
     它们只影响风格层，风格层不存在就一律忽略（不要靠它们调音色，那是模板思维）。
+    签名不能删：selfcheck 与外部示例按这个签名调用；vulture 报的 unused 是预期的。
     """
     sid = "" if style is None else str(style).strip().lower()
     if sid not in ("", "legacy"):
@@ -1596,11 +1591,22 @@ def save(path, x, sr: int = SR) -> Path:
 
 
 def load(path, sr: int = SR) -> np.ndarray:
-    """读 WAV 为 (n,2) float32。本模块不做重采样（配乐统一 48 kHz，sr 参数仅保持签名兼容）。"""
+    """读 WAV 为 (n,2) float32。**按 WAV 头校验采样率，不做重采样**。
+
+    sr 只是期望值：本模块的配乐统一 48 kHz，读一个 44.1k 的文件却按 48k 解释，时长会
+    整体缩短 8.8%（4.41 s 被当成 4.0 s），配乐时长/节拍全错。以前 sr 是死参数（只写进
+    签名、从不读 WAV 头），这种错位静默通过；现在对不上直接 ValueError —— 调用方要么
+    用 48 kHz 重新导出，要么自己重采样后显式绕开本函数。
+    """
     with wave.open(str(path), "rb") as w:
         ch = w.getnchannels()
         sw = w.getsampwidth()
+        got_sr = int(w.getframerate())
         raw = w.readframes(w.getnframes())
+    if got_sr != int(sr):
+        raise ValueError(
+            "scorekit.load: %s 的采样率是 %d Hz，与期望的 %d Hz 不符（本模块不做重采样）。"
+            " 请先用 48 kHz 重新导出，或自行重采样后再使用。" % (path, got_sr, int(sr)))
     if sw == 2:
         a = np.frombuffer(raw, "<i2").astype(np.float64) / 32768.0
     elif sw == 3:

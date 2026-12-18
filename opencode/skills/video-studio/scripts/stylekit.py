@@ -100,13 +100,6 @@ def contrast(c1, c2):
     return (hi + 0.05) / (lo + 0.05)
 
 
-def midpoint(c1, c2):
-    """两色中点（渐变背景的中位亮度，作为文字对比度的参考底）。"""
-    return (int(round((c1[0] + c2[0]) / 2.0)),
-            int(round((c1[1] + c2[1]) / 2.0)),
-            int(round((c1[2] + c2[2]) / 2.0)))
-
-
 def _rgb(seq):
     t = tuple(int(v) for v in seq[:3])
     if len(t) != 3 or any(v < 0 or v > 255 for v in t):
@@ -333,8 +326,17 @@ LAYOUTS_PORTRAIT = {
 
 
 def layout_portrait(name):
-    """取竖屏版式几何；名字与横屏一致（章节轮换用的还是那三个 key）。"""
-    return LAYOUTS_PORTRAIT.get(str(name)) or LAYOUTS_PORTRAIT["left-stack"]
+    """取竖屏版式几何；未知名字报错并列出可用值（与横屏 layout() 同一口径）。
+
+    为什么 fail-closed：名字与横屏一致（章节轮换用的还是那三个 key），而横屏 layout()
+    对未知名字是 raise KeyError；旧实现这里却静默回落 left-stack——同一份剧本在横竖屏
+    下对"写错的版式名"反应不同。竖屏时错名会被悄悄画成 left-stack，评审只会看到
+    "版式和预期不一样"，却查不到是谁把错误吞掉的。
+    """
+    if name not in LAYOUTS_PORTRAIT:
+        raise KeyError("未知竖屏版式 %r；可用：%s"
+                       % (name, " / ".join(LAYOUTS_PORTRAIT.keys())))
+    return LAYOUTS_PORTRAIT[name]
 
 
 def layout(name):
@@ -607,10 +609,10 @@ def main(argv=None):
     ap.add_argument("--lint", action="store_true", help="（没有此能力）批量体检内置主题")
     ap.add_argument("--json", action="store_true", help="配合 --show 输出 JSON")
     a = ap.parse_args(argv)
-    try:
-        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-    except Exception:                                   # noqa: BLE001
-        pass
+    # stderr 也要切：_explain_removed 的中文全部走 stderr，而 Windows 管道默认 GBK。
+    # 唯一实现在 stdio_setup（它同时处理 stdout+stderr，且只在被重定向时切）。
+    from stdio_setup import setup_stdio
+    setup_stdio()
     if a.show or a.list or a.lint:
         _explain_removed("--list / --show / --lint")
         # 退出码 2：与 render.py 的「未知取值」口径一致（不是 1 的「跑失败」）。
